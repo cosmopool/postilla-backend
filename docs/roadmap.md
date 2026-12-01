@@ -13,6 +13,7 @@ What v1.0 has today, by spec section. Status: `done` · `partial` (what's missin
 | Files in R2 | done | Both public domains live; `dict/latest` and the 8 stories' files in both buckets, every `.tilla.gz` checked against its sha256 (2026-11-27). |
 | Endpoints (`GET /stories`, lists, `POST /stories`, `DELETE /stories/<id>`, `GET /version`) | done | Both feeds have the 8 stories, the same 16 records. |
 | The CLI (`translate`, `narrate`, `publish`) | done | `publish` ran against staging and production (2026-11-27). |
+| Words: a sentence's capital looked up in lowercase first | done | Slice "sentence capitals" (2026-12-01): *La*, *A*, *E*, *Io*, *Nella* opening a sentence found an abbreviation, a letter or a name before the article, preposition or pronoun. Changes `band_words` of the published stories, so they need republishing with the next dictionary (slice 3). |
 | The CLI, `postilla vocab` | done | Slice "vocab report" (2026-12-01): words by NVdB band through `tilla.Bands`, shared with `band_words`. |
 | Database, Configuration, Process, Deployment, Tests | done | |
 

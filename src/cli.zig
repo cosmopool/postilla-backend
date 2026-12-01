@@ -317,13 +317,13 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         // band 1 counted under its band and normalized form, the band's digit first.
         var bands = tilla.Bands.open(dict) catch |err| return fail(w, "dict.db {s}: {t}", .{ dict, err });
         defer bands.close();
-        const key_buf = try a.alloc(u8, 2 << 16);
+        const key_buf = try a.alloc(u8, 3 << 16);
         var counts: [4]u32 = @splat(0);
         var outside: std.StringArrayHashMapUnmanaged(u32) = .empty;
         for (it.paragraphs) |p| for (p) |s| {
-            for (words.split(s, try a.alloc(words.Span, s.len))) |span| {
+            for (words.split(s, try a.alloc(words.Span, s.len)), 0..) |span, k| {
                 const word = s[span.start..span.end];
-                const band = bands.band(word, key_buf) catch |err| return fail(w, "dict.db {s}: {t}", .{ dict, err });
+                const band = bands.band(word, k == 0, key_buf) catch |err| return fail(w, "dict.db {s}: {t}", .{ dict, err });
                 counts[band] += 1;
                 if (band == 1) continue;
                 const key = try a.alloc(u8, 1 + word.len);

@@ -102,11 +102,12 @@ The letter table covers the whole letter range above. It was generated once from
 
 The CLI (for `band_words`) and the app (on tap) look a word up in `dict.db` the same way, and stop at the first step that finds a form:
 
-1. `form` = the word as written.
-2. `form_norm` = the normalized word.
-3. If the word has an apostrophe between two letters, steps 1 and 2 again on the part after the last such apostrophe: *l'aria* → *aria*, *dell'anno* → *anno*, *c'è* → *è*.
+1. Only for the first word of a sentence, when it is capitalized (an uppercase first letter, A–Z or À–Þ, and no other uppercase letter): `form` = the word with its first letter lowercased. A sentence's capital is typography, so *La* finds the article *la* before the abbreviation *La*, and *Nella* the preposition before the name. A name opening a sentence still finds itself in step 2 when the lowercase word isn't in the dictionary.
+2. `form` = the word as written.
+3. `form_norm` = the normalized word.
+4. If the word has an apostrophe between two letters, steps 2 and 3 again on the part after the last such apostrophe: *l'aria* → *aria*, *dell'anno* → *anno*, *c'è* → *è*.
 
-`words.lookupKeys` gives these keys in order, skipping a key equal to the one before it; the caller runs them against `form` and `form_norm`.
+`words.lookupKeys(word, opens_sentence, …)` gives these keys in order, skipping a key equal to an earlier one; the caller runs them against `form` and `form_norm`.
 
 A word that finds nothing has no lemma: on tap the app says so, and in `band_words` it counts as band 0.
 

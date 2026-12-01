@@ -256,10 +256,20 @@ const dart_tail =
     \\
     \\bool _isLetter(int c) => RegExp('^[a-z]').hasMatch(normalize(String.fromCharCode(c)));
     \\
-    \\/// The keys to look `word` up by, in order: as written, normalized, then the same two
-    \\/// for the part after the last apostrophe between two letters, skipping a key equal
-    \\/// to the one before it.
-    \\List<String> lookupKeys(String word) {
+    \\bool _isUpper(int c) => (c >= 0x41 && c <= 0x5a) || (c >= 0xc0 && c <= 0xde && c != 0xd7);
+    \\
+    \\/// `word` with its first letter lowercased when it is capitalized: an uppercase first
+    \\/// letter (A–Z, or À–Þ without ×) and no other uppercase letter.
+    \\String _lowerFirst(String word) {
+    \\  final r = word.runes.toList();
+    \\  if (r.isEmpty || !_isUpper(r[0]) || r.skip(1).any(_isUpper)) return word;
+    \\  return String.fromCharCodes([r[0] + 0x20, ...r.skip(1)]);
+    \\}
+    \\
+    \\/// The keys to look `word` up by, in order: lowercased when it opens a sentence and is
+    \\/// capitalized, as written, normalized, then the same two for the part after the last
+    \\/// apostrophe between two letters, skipping a key equal to an earlier one.
+    \\List<String> lookupKeys(String word, {bool opensSentence = false}) {
     \\  final r = word.runes.toList();
     \\  var tail = 0;
     \\  var prev = 0x20;
@@ -268,8 +278,12 @@ const dart_tail =
     \\    if (r[i] < 0x300 || r[i] > 0x36f) prev = r[i];
     \\  }
     \\  final rest = String.fromCharCodes(r.sublist(tail));
-    \\  final all = [word, normalize(word), if (tail > 0) ...[rest, normalize(rest)]];
-    \\  return [for (var i = 0; i < all.length; i++) if (i == 0 || all[i] != all[i - 1]) all[i]];
+    \\  final all = [if (opensSentence) _lowerFirst(word), word, normalize(word), if (tail > 0) ...[rest, normalize(rest)]];
+    \\  final out = <String>[];
+    \\  for (final k in all) {
+    \\    if (!out.contains(k)) out.add(k);
+    \\  }
+    \\  return out;
     \\}
     \\
 ;

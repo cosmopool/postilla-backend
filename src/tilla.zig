@@ -73,10 +73,11 @@ pub const Bands = struct {
     }
 
     /// `word`'s band, 0 to 3: the first of `words.lookupKeys`'s keys that finds a row decides
-    /// it, and a word none finds is band 0. `key_buf.len >= 2 * word.len`.
-    pub fn band(b: Bands, word: []const u8, key_buf: []u8) !u2 {
-        var keys: [4][]const u8 = undefined;
-        for (words.lookupKeys(word, key_buf, &keys)) |key| {
+    /// it, and a word none finds is band 0. `opens_sentence`: `word` is its sentence's first
+    /// word. `key_buf.len >= 3 * word.len`.
+    pub fn band(b: Bands, word: []const u8, opens_sentence: bool, key_buf: []u8) !u2 {
+        var keys: [5][]const u8 = undefined;
+        for (words.lookupKeys(word, opens_sentence, key_buf, &keys)) |key| {
             _ = c.sqlite3_reset(b.lookup.handle);
             _ = c.sqlite3_bind_text(b.lookup.handle, 1, key.ptr, @intCast(key.len), null);
             _ = try b.lookup.step();
@@ -102,7 +103,7 @@ pub fn build(arena: std.mem.Allocator, in: Input, dict: [:0]const u8) !struct { 
     if (in.title.len == 0 or in.subtitle.len == 0 or in.paragraphs.len == 0) return error.Empty;
     if (in.tags.len > count_max or in.paragraphs.len > count_max) return error.TooMany;
     const spans = try arena.alloc(words.Span, 1 << 16);
-    const key_buf = try arena.alloc(u8, 2 << 16);
+    const key_buf = try arena.alloc(u8, 3 << 16);
 
     const italian = std.mem.eql(u8, in.lang.text(), "it") and std.mem.eql(u8, in.original.text(), "it");
     var bands: Bands = .{};
@@ -129,8 +130,8 @@ pub fn build(arena: std.mem.Allocator, in: Input, dict: [:0]const u8) !struct { 
             total += ws.len;
             if (total > count_max) return error.TooManyWords;
             size += wire.strSize(text) + 2 + 4 * ws.len + 8;
-            if (italian) for (ws) |w| {
-                band_words[try bands.band(text[w.start..w.end], key_buf)] += 1;
+            if (italian) for (ws, 0..) |w, k| {
+                band_words[try bands.band(text[w.start..w.end], k == 0, key_buf)] += 1;
             };
             if (sentences < n.times.len) {
                 const t = n.times[sentences];

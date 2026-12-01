@@ -46,6 +46,11 @@ void main() {
     final got = lookupKeys(input);
     if (got.join('|') != want.join('|')) fail('lookupKeys($input) = $got, want $want');
   });
+  final opening = {'La': ['la', 'La'], 'USA': ['USA', 'usa'], '\u00c8': ['\u00e8', '\u00c8', 'e']};
+  opening.forEach((input, want) {
+    final got = lookupKeys(input, opensSentence: true);
+    if (got.join('|') != want.join('|')) fail('lookupKeys($input, opensSentence: true) = $got, want $want');
+  });
   for (final letter in inputs.skip(normalized.length + keys.length)) {
     final once = normalize(letter);
     if (!RegExp(r'^[a-z]+$').hasMatch(once)) fail('normalize($letter) = $once, not ASCII letters');

@@ -66,10 +66,13 @@ pub fn normalize(text: []const u8, out: []u8) []u8 {
     return out[0..n];
 }
 
-/// The keys to look `word` up by, in order: as written, normalized, then the same two for
-/// the part after the last apostrophe between two letters, skipping a key equal to the one
-/// before it. `buf.len >= 2 * word.len` is always enough.
-pub fn lookupKeys(word: []const u8, buf: []u8, keys: *[4][]const u8) []const []const u8 {
+/// The keys to look `word` up by, in order: lowercased when it opens a sentence, as written,
+/// normalized, then the same two for the part after the last apostrophe between two
+/// letters, skipping a key equal to an earlier one. A word opening a sentence goes first in
+/// lowercase when it is capitalized (an uppercase first letter, no other uppercase letter):
+/// that capital is typography, so "La" finds the article before the abbreviation.
+/// `buf.len >= 3 * word.len` is always enough.
+pub fn lookupKeys(word: []const u8, opens_sentence: bool, buf: []u8, keys: *[5][]const u8) []const []const u8 {
     var tail: usize = 0;
     var prev: []const u8 = "";
     var i: usize = 0;
@@ -79,15 +82,43 @@ pub fn lookupKeys(word: []const u8, buf: []u8, keys: *[4][]const u8) []const []c
         if (c.len > 0) prev = c;
         i += len;
     }
-    const norm = normalize(word, buf);
-    const all = [4][]const u8{ word, norm, word[tail..], normalize(word[tail..], buf[norm.len..]) };
+    const lower = if (opens_sentence) lowerFirst(word, buf[0..word.len]) else word;
+    const rest = buf[word.len..];
+    const norm = normalize(word, rest);
+    const all = [5][]const u8{ lower, word, norm, word[tail..], normalize(word[tail..], rest[norm.len..]) };
     var n: usize = 0;
-    for (all[0..if (tail > 0) 4 else 2]) |key| {
-        if (n > 0 and std.mem.eql(u8, key, keys[n - 1])) continue;
+    outer: for (all[0..if (tail > 0) 5 else 3]) |key| {
+        for (keys[0..n]) |k| if (std.mem.eql(u8, key, k)) continue :outer;
         keys[n] = key;
         n += 1;
     }
     return keys[0..n];
+}
+
+/// `word` with its first letter lowercased, into `out`, when the word is capitalized: an
+/// uppercase first letter (A–Z, or À–Þ without ×) and no other uppercase letter. Otherwise
+/// `word` itself.
+fn lowerFirst(word: []const u8, out: []u8) []const u8 {
+    if (word.len == 0) return word;
+    const first = std.unicode.utf8ByteSequenceLength(word[0]) catch return word;
+    if (first > word.len or !isUpper(word[0..first])) return word;
+    var i: usize = first;
+    while (i < word.len) {
+        const len = std.unicode.utf8ByteSequenceLength(word[i]) catch 1;
+        if (i + len > word.len) break;
+        if (isUpper(word[i..][0..len])) return word;
+        i += len;
+    }
+    @memcpy(out, word);
+    if (first == 1) out[0] += 0x20 else out[1] += 0x20; // U+00C0–U+00DE: the second byte, +0x20
+    return out;
+}
+
+/// Whether the UTF-8 character `c` is A–Z or À–Þ (U+00C0–U+00DE) without × (U+00D7).
+fn isUpper(c: []const u8) bool {
+    if (c.len == 1) return c[0] >= 'A' and c[0] <= 'Z';
+    if (c.len != 2 or c[0] != 0xC3) return false;
+    return c[1] >= 0x80 and c[1] <= 0x9E and c[1] != 0x97;
 }
 
 /// The first character of `text`: its normalization and its length in bytes. A byte that

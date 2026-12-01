@@ -43,9 +43,9 @@ test "AC-10, AC-6, AC-7, AC-8: the generated Dart normalize and lookupKeys give 
         var norm_buf: [64]u8 = undefined;
         try expectEqualStrings(words.normalize(input, &norm_buf), fields.next() orelse "");
 
-        var key_buf: [64]u8 = undefined;
-        var keys: [4][]const u8 = undefined;
-        for (words.lookupKeys(input, &key_buf, &keys)) |key| try expectEqualStrings(key, fields.next() orelse "");
+        var key_buf: [96]u8 = undefined;
+        var keys: [5][]const u8 = undefined;
+        for (words.lookupKeys(input, false, &key_buf, &keys)) |key| try expectEqualStrings(key, fields.next() orelse "");
         try expect(fields.next() == null);
     }
     // One line per letter of the table: U+00C0–U+024F without × and ÷.

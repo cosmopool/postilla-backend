@@ -25,10 +25,10 @@ fn expectNormalized(text: []const u8, expected: []const u8) !void {
     try expectEqualStrings(expected, words.normalize(text, &buf));
 }
 
-fn expectKeys(word: []const u8, expected: []const []const u8) !void {
-    var buf: [64]u8 = undefined;
-    var keys: [4][]const u8 = undefined;
-    const got = words.lookupKeys(word, &buf, &keys);
+fn expectKeys(word: []const u8, opens_sentence: bool, expected: []const []const u8) !void {
+    var buf: [96]u8 = undefined;
+    var keys: [5][]const u8 = undefined;
+    const got = words.lookupKeys(word, opens_sentence, &buf, &keys);
     try expectEqual(expected.len, got.len);
     for (expected, got) |want, key| try expectEqualStrings(want, key);
 }
@@ -145,11 +145,24 @@ test "AC-7: every letter in U+00C0–U+024F normalizes to lowercase ASCII letter
     try expectEqual(0x24F - 0xC0 + 1 - 2, entries);
 }
 
-test "AC-8: lookupKeys gives the keys to try in order, skipping one equal to the key before" {
-    try expectKeys("l'aria", &.{ "l'aria", "aria" });
-    try expectKeys("Dell\u{2019}Anno", &.{ "Dell\u{2019}Anno", "dell'anno", "Anno", "anno" });
-    try expectKeys("casa", &.{"casa"});
-    try expectKeys("po'", &.{"po'"});
+test "AC-8: lookupKeys gives the keys to try in order, skipping one equal to an earlier key" {
+    try expectKeys("l'aria", false, &.{ "l'aria", "aria" });
+    try expectKeys("Dell\u{2019}Anno", false, &.{ "Dell\u{2019}Anno", "dell'anno", "Anno", "anno" });
+    try expectKeys("casa", false, &.{"casa"});
+    try expectKeys("po'", false, &.{"po'"});
+}
+
+test "AC-8: a capitalized word opening a sentence is looked up in lowercase first" {
+    try expectKeys("La", true, &.{ "la", "La" });
+    try expectKeys("La", false, &.{ "La", "la" });
+    try expectKeys("Nella", true, &.{ "nella", "Nella" });
+    try expectKeys("Maricchia", true, &.{ "maricchia", "Maricchia" });
+    try expectKeys("Ventiquattrore", true, &.{ "ventiquattrore", "Ventiquattrore" });
+    try expectKeys("\u{C8}", true, &.{ "\u{E8}", "\u{C8}", "e" });
+    try expectKeys("L'aria", true, &.{ "l'aria", "L'aria", "aria" });
+    try expectKeys("casa", true, &.{"casa"});
+    try expectKeys("USA", true, &.{ "USA", "usa" });
+    try expectKeys("McDonald", true, &.{ "McDonald", "mcdonald" });
 }
 
 test "AC-F1: bytes that aren't valid UTF-8 separate words and normalize unchanged" {
