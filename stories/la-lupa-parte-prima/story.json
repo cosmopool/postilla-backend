@@ -1,0 +1,163 @@
+{
+  "id": "8576af90-09a6-4a69-b1d9-fc8e105479b5",
+  "level": 1,
+  "genre": "classici",
+  "tags": [],
+  "work": "La Lupa",
+  "part": 1,
+  "author": "verga",
+  "adapted": 1,
+  "license": "public-domain",
+  "translations": {
+    "it": {
+      "title": "La Lupa, parte prima (adattata)",
+      "subtitle": "Una donna del villaggio vuole un giovane, e lui vuole sua figlia.",
+      "paragraphs": [
+        [
+          "La Lupa è alta e magra.",
+          "Non è più giovane.",
+          "È pallida, ma ha due occhi grandi e le labbra rosse."
+        ],
+        [
+          "Nel villaggio la chiamano la Lupa, perché non è mai contenta.",
+          "Vuole sempre di più.",
+          "Quando passa, le donne fanno il segno della croce.",
+          "Lei cammina sola, come un lupo che ha fame.",
+          "Guarda i figli e i mariti delle altre donne, e loro la seguono.",
+          "La Lupa non va mai in chiesa, né a Pasqua né a Natale."
+        ],
+        [
+          "La Lupa ha una figlia, Maricchia.",
+          "Maricchia è una ragazza buona e brava.",
+          "Ha una casa e un po' di terra, come le altre ragazze.",
+          "Ma nessuno la vuole sposare, perché è la figlia della Lupa.",
+          "Maricchia piange, ma piange di nascosto."
+        ],
+        [
+          "Un giorno arriva al villaggio un bel giovane.",
+          "Si chiama Nanni.",
+          "È stato soldato e adesso lavora nei campi, vicino alla Lupa.",
+          "La Lupa si innamora di lui.",
+          "Quando lo guarda negli occhi, ha sete, come a giugno sotto il sole."
+        ],
+        [
+          "Nanni lavora tranquillo e non guarda la donna.",
+          "«Che cosa avete, gnà Pina?», le domanda.",
+          "Gnà Pina è il vero nome della Lupa.",
+          "Lei lavora tutto il giorno vicino a lui.",
+          "Non si ferma mai, non beve, non riposa.",
+          "Vuole stare sempre accanto a Nanni.",
+          "«Che cosa volete, gnà Pina?», domanda lui ogni tanto."
+        ],
+        [
+          "Una sera gli uomini dormono, stanchi.",
+          "Nella campagna nera i cani piangono.",
+          "La Lupa dice a Nanni: «Voglio te!",
+          "Sei bello come il sole e dolce come il miele.",
+          "Voglio te!»"
+        ],
+        [
+          "Nanni ride.",
+          "«Io invece voglio vostra figlia», risponde.",
+          "La Lupa mette le mani nei capelli e non dice niente.",
+          "Va via e non torna più nei campi."
+        ],
+        [
+          "In ottobre la Lupa vede di nuovo Nanni.",
+          "Adesso lui fa l'olio, vicino alla sua casa.",
+          "Di notte la Lupa sente il rumore della macchina dell'olio e non dorme.",
+          "«Prendi il sacco delle olive e vieni con me», dice alla figlia."
+        ],
+        [
+          "Nanni lavora con la mula e le olive.",
+          "«Vuoi mia figlia Maricchia?», gli domanda la Lupa.",
+          "«Che cosa date a vostra figlia?», risponde Nanni.",
+          "«Lei ha la roba di suo padre, e io le do la mia casa.",
+          "Per me basta un angolo della cucina, per dormire.»",
+          "«Allora ne parliamo a Natale», dice Nanni."
+        ],
+        [
+          "Nanni è sporco di olio e di olive.",
+          "Maricchia non lo vuole.",
+          "Ma la madre la prende per i capelli, davanti al fuoco.",
+          "«Se non lo sposi, ti ammazzo!», le dice piano, con i denti stretti."
+        ]
+      ]
+    },
+    "pt-BR": {
+      "title": "A Loba, primeira parte (adaptada)",
+      "subtitle": "Uma mulher do vilarejo quer um rapaz, e ele quer a filha dela.",
+      "paragraphs": [
+        [
+          "A Loba é alta e magra.",
+          "Já não é jovem.",
+          "É pálida, mas tem dois olhos grandes e os lábios vermelhos."
+        ],
+        [
+          "No vilarejo a chamam de Loba, porque ela nunca está contente.",
+          "Quer sempre mais.",
+          "Quando ela passa, as mulheres fazem o sinal da cruz.",
+          "Ela anda sozinha, como um lobo com fome.",
+          "Olha para os filhos e os maridos das outras mulheres, e eles a seguem.",
+          "A Loba nunca vai à igreja, nem na Páscoa nem no Natal."
+        ],
+        [
+          "A Loba tem uma filha, Maricchia.",
+          "Maricchia é uma moça boa e direita.",
+          "Tem uma casa e um pouco de terra, como as outras moças.",
+          "Mas ninguém quer se casar com ela, porque é a filha da Loba.",
+          "Maricchia chora, mas chora escondido."
+        ],
+        [
+          "Um dia chega ao vilarejo um rapaz bonito.",
+          "Ele se chama Nanni.",
+          "Foi soldado e agora trabalha no campo, perto da Loba.",
+          "A Loba se apaixona por ele.",
+          "Quando olha nos olhos dele, sente sede, como em junho debaixo do sol."
+        ],
+        [
+          "Nanni trabalha tranquilo e não olha para a mulher.",
+          "“O que a senhora tem, dona Pina?”, ele pergunta.",
+          "Pina é o nome verdadeiro da Loba.",
+          "Ela trabalha o dia todo perto dele.",
+          "Nunca para, não bebe, não descansa.",
+          "Quer estar sempre ao lado de Nanni.",
+          "“O que a senhora quer, dona Pina?”, ele pergunta de vez em quando."
+        ],
+        [
+          "Uma noite os homens dormem, cansados.",
+          "No campo escuro os cães choram.",
+          "A Loba diz a Nanni: “Eu quero você!",
+          "Você é bonito como o sol e doce como o mel.",
+          "Eu quero você!”"
+        ],
+        [
+          "Nanni ri.",
+          "“Eu, ao contrário, quero a sua filha”, ele responde.",
+          "A Loba põe as mãos nos cabelos e não diz nada.",
+          "Vai embora e não volta mais ao campo."
+        ],
+        [
+          "Em outubro a Loba vê Nanni de novo.",
+          "Agora ele faz azeite, perto da casa dela.",
+          "De noite a Loba ouve o barulho da máquina de azeite e não dorme.",
+          "“Pegue o saco de azeitonas e venha comigo”, diz à filha."
+        ],
+        [
+          "Nanni trabalha com a mula e as azeitonas.",
+          "“Você quer a minha filha Maricchia?”, pergunta a Loba.",
+          "“O que a senhora dá para a sua filha?”, responde Nanni.",
+          "“Ela tem as coisas do pai, e eu dou a minha casa para ela.",
+          "Para mim basta um canto da cozinha, para dormir.”",
+          "“Então a gente conversa no Natal”, diz Nanni."
+        ],
+        [
+          "Nanni está sujo de azeite e de azeitonas.",
+          "Maricchia não o quer.",
+          "Mas a mãe a pega pelos cabelos, na frente do fogo.",
+          "“Se você não se casar com ele, eu te mato!”, diz baixinho, com os dentes cerrados."
+        ]
+      ]
+    }
+  }
+}
