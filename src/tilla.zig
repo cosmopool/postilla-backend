@@ -45,6 +45,48 @@ comptime {
     assert(count_max == std.math.maxInt(@FieldType(words.Span, "end")));
 }
 
+/// The `dict.db` lookup that gives an Italian word its NVdB band (specification.md,
+/// Vocabulary coverage): `tilla.build` counts `band_words` with it, `postilla vocab` its report.
+pub const Bands = struct {
+    dict_db: db.Db = .{},
+    lookup: db.Stmt = .{ .db = .{} },
+
+    /// Opens the `dict.db` at `dict` read-only and prepares the lookup.
+    pub fn open(dict: [:0]const u8) !Bands {
+        var b: Bands = .{ .dict_db = try db.openReadOnly(dict) };
+        errdefer b.close();
+        // The key's lowest band among the lemmas it leads to by `form`, else by `form_norm`,
+        // with band 0 ranked last; NULL when it leads to none.
+        b.lookup = try b.dict_db.prepare(
+            \\SELECT coalesce(
+            \\  (SELECT min(CASE band WHEN 0 THEN 4 ELSE band END) FROM form JOIN entry ON id = entry_id WHERE form = ?1),
+            \\  (SELECT min(CASE band WHEN 0 THEN 4 ELSE band END) FROM form JOIN entry ON id = entry_id WHERE form_norm = ?1)) % 4
+        );
+        return b;
+    }
+
+    /// Closes the lookup and the database; a zero `Bands` closes nothing.
+    pub fn close(b: *Bands) void {
+        _ = c.sqlite3_finalize(b.lookup.handle);
+        b.dict_db.close();
+        b.* = .{};
+    }
+
+    /// `word`'s band, 0 to 3: the first of `words.lookupKeys`'s keys that finds a row decides
+    /// it, and a word none finds is band 0. `key_buf.len >= 2 * word.len`.
+    pub fn band(b: Bands, word: []const u8, key_buf: []u8) !u2 {
+        var keys: [4][]const u8 = undefined;
+        for (words.lookupKeys(word, key_buf, &keys)) |key| {
+            _ = c.sqlite3_reset(b.lookup.handle);
+            _ = c.sqlite3_bind_text(b.lookup.handle, 1, key.ptr, @intCast(key.len), null);
+            _ = try b.lookup.step();
+            if (c.sqlite3_column_type(b.lookup.handle, 0) == c.SQLITE_NULL) continue;
+            return @intCast(c.sqlite3_column_int(b.lookup.handle, 0));
+        }
+        return 0;
+    }
+};
+
 /// Builds `in`'s `.tilla`, looking `band_words` up in the `dict.db` at `dict` only for the
 /// Italian original. An input that would break a reader rule is refused before writing.
 ///
@@ -63,20 +105,9 @@ pub fn build(arena: std.mem.Allocator, in: Input, dict: [:0]const u8) !struct { 
     const key_buf = try arena.alloc(u8, 2 << 16);
 
     const italian = std.mem.eql(u8, in.lang.text(), "it") and std.mem.eql(u8, in.original.text(), "it");
-    var dict_db: db.Db = .{};
-    defer dict_db.close();
-    var lookup: db.Stmt = .{ .db = dict_db };
-    defer _ = c.sqlite3_finalize(lookup.handle);
-    if (italian) {
-        dict_db = try db.openReadOnly(dict);
-        // The key's lowest band among the lemmas it leads to by `form`, else by `form_norm`,
-        // with band 0 ranked last; NULL when it leads to none.
-        lookup = try dict_db.prepare(
-            \\SELECT coalesce(
-            \\  (SELECT min(CASE band WHEN 0 THEN 4 ELSE band END) FROM form JOIN entry ON id = entry_id WHERE form = ?1),
-            \\  (SELECT min(CASE band WHEN 0 THEN 4 ELSE band END) FROM form JOIN entry ON id = entry_id WHERE form_norm = ?1)) % 4
-        );
-    }
+    var bands: Bands = .{};
+    defer bands.close();
+    if (italian) bands = try .open(dict);
 
     // First pass: check every sentence and the narration, count the words and size the file
     // (96 bytes of fixed-size header fields, then the strs and paragraphs).
@@ -99,17 +130,7 @@ pub fn build(arena: std.mem.Allocator, in: Input, dict: [:0]const u8) !struct { 
             if (total > count_max) return error.TooManyWords;
             size += wire.strSize(text) + 2 + 4 * ws.len + 8;
             if (italian) for (ws) |w| {
-                var keys: [4][]const u8 = undefined;
-                var band: usize = 0;
-                for (words.lookupKeys(text[w.start..w.end], key_buf, &keys)) |key| {
-                    _ = c.sqlite3_reset(lookup.handle);
-                    _ = c.sqlite3_bind_text(lookup.handle, 1, key.ptr, @intCast(key.len), null);
-                    _ = try lookup.step();
-                    if (c.sqlite3_column_type(lookup.handle, 0) == c.SQLITE_NULL) continue;
-                    band = @intCast(c.sqlite3_column_int(lookup.handle, 0));
-                    break;
-                }
-                band_words[band] += 1;
+                band_words[try bands.band(text[w.start..w.end], key_buf)] += 1;
             };
             if (sentences < n.times.len) {
                 const t = n.times[sentences];
