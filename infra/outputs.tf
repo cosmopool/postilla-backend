@@ -50,3 +50,27 @@ output "cli_env_staging" {
     POSTILLA_R2_BUCKET=${cloudflare_r2_bucket.staging_stories.name}
   EOT
 }
+
+# `tofu output -raw content_build_env` prints postilla-content's production secrets as dotenv,
+# for its `production` GitHub environment:
+#   gh secret set -R cosmopool/postilla-content --env production -f <(tofu output -raw content_build_env)
+output "content_build_env" {
+  sensitive = true
+  value     = <<-EOT
+    R2_ACCOUNT_ID=${var.cloudflare_account_id}
+    R2_ACCESS_KEY_ID=${cloudflare_account_token.content_build.id}
+    R2_SECRET_ACCESS_KEY=${local.content_secret}
+    R2_BUCKET=${cloudflare_r2_bucket.stories.name}
+  EOT
+}
+
+# The same for its `staging` GitHub environment.
+output "content_build_env_staging" {
+  sensitive = true
+  value     = <<-EOT
+    R2_ACCOUNT_ID=${var.cloudflare_account_id}
+    R2_ACCESS_KEY_ID=${cloudflare_account_token.content_build_staging.id}
+    R2_SECRET_ACCESS_KEY=${local.content_staging_secret}
+    R2_BUCKET=${cloudflare_r2_bucket.staging_stories.name}
+  EOT
+}

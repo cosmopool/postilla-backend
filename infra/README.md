@@ -16,6 +16,7 @@ Terraform for everything [Deployment](../docs/specification.md#deployment) needs
 | `cloudflare_dns_record.api_a`, `api_aaaa` | `api.postilla.kaiodelphino.com` → the VPS, not proxied (Caddy does TLS) |
 | `cloudflare_r2_bucket.staging_stories` | Staging's story bucket, `postilla-stories-staging` |
 | `cloudflare_account_token.cli_staging` | The CLI's R2 key against staging: objects in the staging story bucket only |
+| `cloudflare_account_token.content_build`, `content_build_staging` | postilla-content's release workflow: publishes `dict/` in the story bucket, or in staging's |
 | `random_password.staging_author_token` | Staging's bearer token, never valid on production |
 | `cloudflare_dns_record.staging_a`, `staging_aaaa` | `staging-api.postilla.kaiodelphino.com` → the same VPS |
 
@@ -112,6 +113,14 @@ loading `cli.staging.env` into the environment points one command at staging:
 ```bash
 tofu output -raw cli_env_staging
 env $(grep -v '^#' cli.staging.env) postilla publish …   # bash; in fish: env (grep -v '^#' cli.staging.env) …
+```
+
+postilla-content's `release` workflow publishes the dictionary with its own keys, one per
+bucket. Put them in that repository's GitHub environments (`staging`, `production`):
+
+```bash
+gh secret set -R cosmopool/postilla-content --env staging -f <(tofu output -raw content_build_env_staging)
+gh secret set -R cosmopool/postilla-content --env production -f <(tofu output -raw content_build_env)
 ```
 
 ## Deploying the server

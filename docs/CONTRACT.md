@@ -6,7 +6,7 @@ O que o app Postilla e o backend leem do que é gerado aqui (ARQ-07): só o dici
 zig build run -- fetch     baixa as fontes em data/
 zig build run -- dict      out/dict.db
 zig build run -- pack      out/dict-<versão>.db.gz e out/SHA256SUMS
-zig build run -- publish   envia o pacote ao R2 e atualiza dict/latest
+tools/publish_dict.sh <gz> envia o pacote ao R2 e atualiza dict/latest (workflow release)
 zig build test
 ```
 

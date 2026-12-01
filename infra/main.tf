@@ -7,9 +7,11 @@ locals {
   r2_host = "${var.cloudflare_account_id}.r2.cloudflarestorage.com"
   # An R2 S3 key pair comes from an API token: the token's id is the access key id and the
   # sha256 of its value is the secret.
-  cli_secret         = sha256(cloudflare_account_token.cli.value)
-  cli_staging_secret = sha256(cloudflare_account_token.cli_staging.value)
-  litestream_secret  = sha256(cloudflare_account_token.litestream.value)
+  cli_secret             = sha256(cloudflare_account_token.cli.value)
+  cli_staging_secret     = sha256(cloudflare_account_token.cli_staging.value)
+  content_secret         = sha256(cloudflare_account_token.content_build.value)
+  content_staging_secret = sha256(cloudflare_account_token.content_build_staging.value)
+  litestream_secret      = sha256(cloudflare_account_token.litestream.value)
 }
 
 # --- R2 ----------------------------------------------------------------------
@@ -83,6 +85,33 @@ resource "cloudflare_account_token" "cli" {
 resource "cloudflare_account_token" "cli_staging" {
   account_id = var.cloudflare_account_id
   name       = "postilla-cli (${var.staging_story_bucket})"
+  policies = [{
+    effect            = "allow"
+    permission_groups = [{ id = local.r2_write_group }]
+    resources = jsonencode({
+      "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.staging_stories.name}" = "*"
+    })
+  }]
+}
+
+# postilla-content's release workflow: publishes dict/ in the story bucket (its CONTRACT.md,
+# Publishing). A key of its own, so it can be revoked without touching the CLI's.
+resource "cloudflare_account_token" "content_build" {
+  account_id = var.cloudflare_account_id
+  name       = "postilla-content-build (${var.story_bucket})"
+  policies = [{
+    effect            = "allow"
+    permission_groups = [{ id = local.r2_write_group }]
+    resources = jsonencode({
+      "com.cloudflare.edge.r2.bucket.${var.cloudflare_account_id}_default_${cloudflare_r2_bucket.stories.name}" = "*"
+    })
+  }]
+}
+
+# The same against staging: the staging story bucket only.
+resource "cloudflare_account_token" "content_build_staging" {
+  account_id = var.cloudflare_account_id
+  name       = "postilla-content-build (${var.staging_story_bucket})"
   policies = [{
     effect            = "allow"
     permission_groups = [{ id = local.r2_write_group }]
