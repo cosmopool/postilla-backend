@@ -64,6 +64,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "tilla", .module = tilla },
         .{ .name = "r2", .module = r2 },
         .{ .name = "outbound.zig", .module = outbound },
+        .{ .name = "words", .module = words },
     } });
 
     // `audio.encode`: libopus (the float build, no intrinsics) under libopusenc, and libFLAC

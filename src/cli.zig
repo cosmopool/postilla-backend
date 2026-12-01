@@ -1,15 +1,17 @@
 //! postilla: the authoring CLI (specification.md, The CLI). Each command works on one
-//! story folder: `translate`, `narrate` and `publish`.
+//! story folder: `translate`, `narrate`, `publish` and `vocab`.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const assert = std.debug.assert;
 const server = @import("server");
 const wire = server.wire;
 const tilla = @import("tilla");
 const r2 = @import("r2");
 const outbound = @import("outbound.zig");
+const words = @import("words");
 
 const usage =
     \\usage: postilla <command> <folder>
@@ -17,6 +19,7 @@ const usage =
     \\  translate <folder> [--force] [--redo <lang>]   moderate the Italian, translate the missing languages
     \\  narrate   <folder>                             narrate every language with target 1
     \\  publish   <folder>                             build the .tilla files, upload to R2, POST /stories
+    \\  vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
     \\
     \\Run `postilla --help` for what each command does, the story folder and the configuration.
     \\
@@ -24,7 +27,7 @@ const usage =
 
 /// `postilla --help` (specification.md, The CLI).
 const help =
-    \\postilla: moderate, translate, narrate and publish one Postilla story.
+    \\postilla: moderate, translate, narrate, publish and check one Postilla story.
     \\
     \\Usage:
     \\  postilla <command> <folder> [options]
@@ -34,7 +37,7 @@ const help =
     \\Every command works on one story folder. It reads <folder>/story.json, checks it
     \\(the story.json rules in the spec), and writes its results back there, so any
     \\step can be rerun on its own and you can read and edit the files between steps.
-    \\Keep the story folders in git.
+    \\Keep the story folders in git. vocab never writes the folder.
     \\
     \\Commands:
     \\  translate <folder> [--force] [--redo <lang>]
@@ -63,6 +66,17 @@ const help =
     \\      translation, uploads the .tilla.gz, .opus and .flac files to R2 and
     \\      publishes the story with POST /stories.
     \\
+    \\  vocab <folder>
+    \\      Counts the Italian's words by NVdB band with dict.db, the same count
+    \\      publish writes as band_words: the total, each band (1 fondamentale,
+    \\      2 alto uso, 3 alta disponibilità, 0 outside or not found) with its
+    \\      share, the share outside band 1, then every word outside band 1,
+    \\      normalized, with its band and count, most frequent first. Prints to
+    \\      stdout; writes nothing but the dict cache. Uses the build in POSTILLA_DICT_DIR
+    \\      when there is exactly one, with no network and no other variable;
+    \\      otherwise downloads the current one as publish does, which needs the
+    \\      POSTILLA_R2_* variables. Run publish (or empty the cache) to update it.
+    \\
     \\Story folder:
     \\  story.json             the story: header fields, every translation,
     \\                         moderation scores, narration times
@@ -71,7 +85,7 @@ const help =
     \\Configuration:
     \\  Read from the environment, then from ./cli.env (KEY=value lines, # comments);
     \\  a variable set in the environment wins. See cli.env.example.
-    \\  Required:
+    \\  Required (vocab needs none of them with a cached dict.db, else only R2's):
     \\    POSTILLA_SERVER_URL            base URL of postilla-server
     \\    POSTILLA_AUTHOR_TOKEN          the server's token, for POST /stories
     \\    POSTILLA_OPENCODE_KEY          OpenCode key (Jev, DeepSeek)
@@ -120,7 +134,8 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
         stdout.interface.writeAll("postilla " ++ server.version ++ "\n") catch {};
         return 0;
     }
-    var ok = (args.len == 3 and (std.mem.eql(u8, args[1], "publish") or std.mem.eql(u8, args[1], "narrate"))) or (args.len >= 3 and std.mem.eql(u8, args[1], "translate"));
+    const cmd = std.meta.stringToEnum(Command, if (args.len >= 3) args[1] else "") orelse .none;
+    var ok = (args.len == 3 and cmd != .none) or (args.len > 3 and cmd == .translate);
     var force = false;
     var redo: []const u8 = "";
     var i: usize = 3;
@@ -136,8 +151,10 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
         out.interface.writeAll(usage) catch {};
         return 2;
     }
-    return command(io, arena, env, cwd, args[2], &out.interface, args[1][0] == 't', args[1][0] == 'n', force, redo) catch |err| fail(&out.interface, "{s}: {t}", .{ args[1], err });
+    return command(io, arena, env, cwd, args[2], &out.interface, cmd, force, redo) catch |err| fail(&out.interface, "{s}: {t}", .{ args[1], err });
 }
+
+const Command = enum { none, translate, narrate, publish, vocab };
 
 /// Prints one line naming what failed; returns exit code 1.
 fn fail(w: *Io.Writer, comptime format: []const u8, args: anytype) u8 {
@@ -185,12 +202,15 @@ const system_message =
     \\- Reply with only a JSON array of strings: one {0s} sentence per Italian sentence, in the same order, the same count. No commentary, no code fences.
 ;
 
-/// `postilla translate`, `narrate` and `publish <folder>` (specification.md, The CLI): the
-/// configuration, `story.json`'s rules and the server's lists, which all share, then
-/// `translate`'s moderation and translations, `narrate`'s Speechify streams, or `publish`'s
-/// `.tilla` builds, uploads and last `POST /stories`. Nothing goes to OpenCode, Speechify or
-/// R2 until every check has passed.
-fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folder: []const u8, w: *Io.Writer, translate: bool, narrate: bool, force: bool, redo: []const u8) !u8 {
+/// `postilla translate`, `narrate`, `publish` and `vocab <folder>` (specification.md, The
+/// CLI): the configuration and `story.json`'s rules, which all share, then `vocab`'s report,
+/// or the server's lists and `translate`'s moderation and translations, `narrate`'s
+/// Speechify streams, or `publish`'s `.tilla` builds, uploads and last `POST /stories`.
+/// Nothing goes to OpenCode, Speechify or R2 until every check has passed.
+fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folder: []const u8, w: *Io.Writer, cmd: Command, force: bool, redo: []const u8) !u8 {
+    assert(cmd != .none);
+    const translate = cmd == .translate;
+    const narrate = cmd == .narrate;
     if (cwd.readFileAlloc(io, "cli.env", a, .limited(1 << 20))) |text| {
         var lines = std.mem.splitScalar(u8, text, '\n');
         var n: usize = 0;
@@ -205,8 +225,8 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
     for ([_][]const u8{
         "POSTILLA_SERVER_URL",    "POSTILLA_AUTHOR_TOKEN",     "POSTILLA_OPENCODE_KEY",         "POSTILLA_SPEECHIFY_KEY",
         "POSTILLA_R2_ACCOUNT_ID", "POSTILLA_R2_ACCESS_KEY_ID", "POSTILLA_R2_SECRET_ACCESS_KEY", "POSTILLA_R2_BUCKET",
-    }) |name| if (@as([]const u8, env.get(name) orelse "").len == 0) return fail(w, "{s}: required", .{name});
-    const server_url = env.get("POSTILLA_SERVER_URL").?;
+    }) |name| if (cmd != .vocab and @as([]const u8, env.get(name) orelse "").len == 0) return fail(w, "{s}: required", .{name});
+    const server_url = env.get("POSTILLA_SERVER_URL") orelse "";
     const endpoint = env.get("POSTILLA_R2_ENDPOINT") orelse "";
     if (endpoint.len > 0 and std.mem.find(u8, endpoint, "://") == null) return fail(w, "POSTILLA_R2_ENDPOINT: not a URL", .{});
     const opencode_env = env.get("POSTILLA_OPENCODE_URL") orelse "";
@@ -219,11 +239,13 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
     const threshold = std.fmt.parseFloat(f64, if (threshold_env.len > 0) threshold_env else "0.9") catch -1;
     if (translate and !(threshold >= 0 and threshold <= 1)) return fail(w, "POSTILLA_MODERATION_THRESHOLD: not a number from 0 to 1", .{});
     const client: r2.Client = .{
-        .endpoint = if (endpoint.len > 0) endpoint else try std.fmt.allocPrint(a, "https://{s}.r2.cloudflarestorage.com", .{env.get("POSTILLA_R2_ACCOUNT_ID").?}),
-        .bucket = env.get("POSTILLA_R2_BUCKET").?,
-        .access_key_id = env.get("POSTILLA_R2_ACCESS_KEY_ID").?,
-        .secret_access_key = env.get("POSTILLA_R2_SECRET_ACCESS_KEY").?,
+        .endpoint = if (endpoint.len > 0) endpoint else try std.fmt.allocPrint(a, "https://{s}.r2.cloudflarestorage.com", .{env.get("POSTILLA_R2_ACCOUNT_ID") orelse ""}),
+        .bucket = env.get("POSTILLA_R2_BUCKET") orelse "",
+        .access_key_id = env.get("POSTILLA_R2_ACCESS_KEY_ID") orelse "",
+        .secret_access_key = env.get("POSTILLA_R2_SECRET_ACCESS_KEY") orelse "",
     };
+    const dict_env = env.get("POSTILLA_DICT_DIR") orelse "";
+    const dict_dir = if (dict_env.len > 0) dict_env else "./dict";
 
     var dir = cwd.openDir(io, folder, .{}) catch |err| return fail(w, "{s}: {t}", .{ folder, err });
     defer dir.close(io);
@@ -272,6 +294,74 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         chars += try std.unicode.utf8CountCodepoints(s);
     };
     if (chars > 20_000) return fail(w, "story.json: it: {d} characters, above 20 000", .{chars});
+
+    if (cmd == .vocab) {
+        // The cached build when it is the only one, with no network; else the current one
+        // from R2, as publish gets it.
+        var cached: [:0]const u8 = "";
+        var builds: usize = 0;
+        if (cwd.openDir(io, dict_dir, .{ .iterate = true })) |d| {
+            defer d.close(io);
+            var entries = d.iterate();
+            while (try entries.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".db")) {
+                builds += 1;
+                cached = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dict_dir, e.name }, 0);
+            };
+        } else |err| if (err != error.FileNotFound) return fail(w, "dict: {t}", .{err});
+        if (builds != 1) for ([_][]const u8{ "POSTILLA_R2_ACCOUNT_ID", "POSTILLA_R2_ACCESS_KEY_ID", "POSTILLA_R2_SECRET_ACCESS_KEY", "POSTILLA_R2_BUCKET" }) |name| {
+            if (@as([]const u8, env.get(name) orelse "").len == 0) return fail(w, "{s}: required, no single dict.db in {s}", .{ name, dict_dir });
+        };
+        const dict = if (builds == 1) cached else dictPath(io, a, cwd, client, dict_dir) catch |err| return fail(w, "dict: {t}", .{err});
+
+        // Every Italian word's band, as `tilla.build` counts `band_words`; each word outside
+        // band 1 counted under its band and normalized form, the band's digit first.
+        var bands = tilla.Bands.open(dict) catch |err| return fail(w, "dict.db {s}: {t}", .{ dict, err });
+        defer bands.close();
+        const key_buf = try a.alloc(u8, 2 << 16);
+        var counts: [4]u32 = @splat(0);
+        var outside: std.StringArrayHashMapUnmanaged(u32) = .empty;
+        for (it.paragraphs) |p| for (p) |s| {
+            for (words.split(s, try a.alloc(words.Span, s.len))) |span| {
+                const word = s[span.start..span.end];
+                const band = bands.band(word, key_buf) catch |err| return fail(w, "dict.db {s}: {t}", .{ dict, err });
+                counts[band] += 1;
+                if (band == 1) continue;
+                const key = try a.alloc(u8, 1 + word.len);
+                key[0] = '0' + @as(u8, band);
+                const norm = words.normalize(word, key[1..]);
+                const entry = try outside.getOrPutValue(a, key[0 .. 1 + norm.len], 0);
+                entry.value_ptr.* += 1;
+            }
+        };
+        const Sort = struct {
+            keys: []const []const u8,
+            values: []const u32,
+            pub fn lessThan(c: @This(), x: usize, y: usize) bool {
+                if (c.values[x] != c.values[y]) return c.values[x] > c.values[y];
+                return std.mem.order(u8, c.keys[x][1..], c.keys[y][1..]).compare(.lt) or
+                    (std.mem.eql(u8, c.keys[x][1..], c.keys[y][1..]) and c.keys[x][0] < c.keys[y][0]);
+            }
+        };
+        outside.sort(Sort{ .keys = outside.keys(), .values = outside.values() });
+
+        var buf: [4096]u8 = undefined;
+        var stdout = Io.File.stdout().writerStreaming(io, &buf);
+        const o = &stdout.interface;
+        const total = counts[0] + counts[1] + counts[2] + counts[3];
+        const share = struct {
+            fn f(n: u32, of: u32) f64 {
+                return if (of == 0) 0 else 100 * @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(of));
+            }
+        }.f;
+        try o.print("words {d}\n", .{total});
+        for ([_]u2{ 1, 2, 3, 0 }, [_][]const u8{ "fondamentale         ", "alto uso             ", "alta disponibilità   ", "outside or not found " }) |band, name|
+            try o.print("band {d} {s}{d:>6} {d:>5.1}%\n", .{ band, name, counts[band], share(counts[band], total) });
+        try o.print("not in band 1               {d:>6} {d:>5.1}%\n", .{ total - counts[1], share(total - counts[1], total) });
+        if (outside.count() > 0) try o.writeAll("\nnot in band 1, most frequent first (count, band, word):\n");
+        for (outside.keys(), outside.values()) |key, n| try o.print("{d:>6}  {c}  {s}\n", .{ n, key[0], key[1..] });
+        try o.flush();
+        return 0;
+    }
 
     // The server's lists, each id with its `target` and `translate` (/languages only).
     var lists: [4]std.StringArrayHashMapUnmanaged([2]u8) = @splat(.empty);
@@ -490,10 +580,7 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         try inputs.append(a, in);
     }
 
-    const dict_env = env.get("POSTILLA_DICT_DIR") orelse "";
-    const dict_dir = if (dict_env.len > 0) dict_env else "./dict";
-    cwd.createDirPath(io, dict_dir) catch |err| if (err != error.NotDir) return fail(w, "dict: {t}", .{err});
-    const dict = try a.dupeSentinel(u8, client.dict(io, a, dict_dir) catch |err| return fail(w, "dict: {t}", .{err}), 0);
+    const dict = dictPath(io, a, cwd, client, dict_dir) catch |err| return fail(w, "dict: {t}", .{err});
     var uploads: std.ArrayList([2][]const u8) = .empty;
     var body: wire.Writer = .{ .buf = try a.alloc(u8, 22 + 40 * inputs.items.len) };
     body.header("STRY");
@@ -517,4 +604,11 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
     if (res.status != .ok) return fail(w, "POST /stories: {d} {s}", .{ @backingInt(res.status), std.mem.trimEnd(u8, res.body, "\n") });
     try w.print("published {s}\n", .{&id.text()});
     return 0;
+}
+
+/// The current `dict.db` build in `dir`, downloaded from R2 unless it is there
+/// (specification.md, Vocabulary coverage).
+fn dictPath(io: Io, a: Allocator, cwd: Io.Dir, client: r2.Client, dir: []const u8) ![:0]const u8 {
+    cwd.createDirPath(io, dir) catch |err| if (err != error.NotDir) return err;
+    return a.dupeSentinel(u8, try client.dict(io, a, dir), 0);
 }

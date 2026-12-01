@@ -253,15 +253,16 @@ No body; any body sent is ignored. `<id>` is the story UUID in its written form,
 
 ## The CLI
 
-`postilla <command> <folder>` works on one story folder. Each command reads `story.json` in the folder and writes its results back there, so the folder is the state between commands: any command can be rerun on its own, and you read and edit the files between them. Keep the story folders in git.
+`postilla <command> <folder>` works on one story folder. Each command reads `story.json` in the folder and writes its results back there (except `vocab`, which only reads), so the folder is the state between commands: any command can be rerun on its own, and you read and edit the files between them. Keep the story folders in git.
 
 ```
 postilla translate <folder> [--force] [--redo <lang>]   moderate the Italian, translate the missing languages
 postilla narrate   <folder>                             narrate every language with target 1
 postilla publish   <folder>                             build the .tilla files, upload to R2, POST /stories
+postilla vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
 ```
 
-The CLI reads the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder, an unknown or repeated flag, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
+`translate`, `narrate` and `publish` read the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder, an unknown or repeated flag, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
 
 ### Story folder
 
@@ -445,9 +446,31 @@ A `.tilla` word is only a span, looked up by form; `dict.db` entry ids change be
 
 #### Building and uploading
 
-The CLI writes one `.tilla` per translation ([tilla.md](tilla.md)): the story-level fields, the translation's title, subtitle and sentences, its word spans by the word rule in tilla.md, `words`, `band_words`, and, for a narrated translation, `audio_ms`, `opus_sha256`, `opus_size` and the sentence times. `tilla.build` (`src/tilla.zig`) writes it, with its gzip and sha256, and refuses the inputs tilla.md lists under Reader rules. For `band_words` it tries each of `words.lookupKeys`'s keys against `form`, then `form_norm`; the first key that finds a row decides the word's band. `dict.db` is opened only for the Italian original, read-only and with no pragmas, so the cached build is never written (no `-wal` or `-shm`, and a read-only file works); a `dict.db` that can't be opened or read fails the build, naming the dictionary, before any upload. The sha256 is taken of the `.tilla` before gzip, so an unchanged translation keeps its sha256, its key and its cursor whatever the gzip library or level does; the gzip needs no fixed settings.
+The CLI writes one `.tilla` per translation ([tilla.md](tilla.md)): the story-level fields, the translation's title, subtitle and sentences, its word spans by the word rule in tilla.md, `words`, `band_words`, and, for a narrated translation, `audio_ms`, `opus_sha256`, `opus_size` and the sentence times. `tilla.build` (`src/tilla.zig`) writes it, with its gzip and sha256, and refuses the inputs tilla.md lists under Reader rules. For `band_words` it tries each of `words.lookupKeys`'s keys against `form`, then `form_norm`; the first key that finds a row decides the word's band. That lookup is `tilla.Bands`, which `postilla vocab` calls too, so both count with the same SQL and the same keys. `dict.db` is opened only for the Italian original, read-only and with no pragmas, so the cached build is never written (no `-wal` or `-shm`, and a read-only file works); a `dict.db` that can't be opened or read fails the build, naming the dictionary, before any upload. The sha256 is taken of the `.tilla` before gzip, so an unchanged translation keeps its sha256, its key and its cursor whatever the gzip library or level does; the gzip needs no fixed settings.
 
 It uploads every translation's `.tilla.gz`, `.opus` and `.flac` to R2 under the keys in [Files in R2](#files-in-r2). Keys are content-addressed, so uploading a file that is already there writes the same bytes again. They go up one at a time, every `.tilla.gz` first, then the audio, each printed as `uploaded <key>` once R2 has it; an upload that fails after its retries stops the command naming the key, before `POST /stories`. Last, after every file is in R2, it sends `POST /stories` with every translation's `lang` and `sha256`, and the server takes the cursors, then prints `published <id>`. A non-200 answer is printed with the server's reason line and the command exits 1. A 409 for a missing published translation means the folder lacks a language the story was published in: add it back.
+
+### `postilla vocab`
+
+Prints how much of the Italian is outside the NVdB vocabolario fondamentale, for adapting a text to a level before publishing it. It checks `story.json` by the same rules as the other commands, then counts every word of the `it` translation's sentences (the word rule in [tilla.md, Words](tilla.md#words)) by band with `tilla.Bands`, the lookup `tilla.build` uses for `band_words` ([Vocabulary coverage](#vocabulary-coverage)), so its counts are the `band_words` that `publish` would write with the same `dict.db` and the app shows. Title and subtitle aren't counted, as in `band_words`. It prints to stdout:
+
+```
+words 15
+band 1 fondamentale              2  13.3%
+band 2 alto uso                  2  13.3%
+band 3 alta disponibilità        1   6.7%
+band 0 outside or not found     10  66.7%
+not in band 1                   13  86.7%
+
+not in band 1, most frequent first (count, band, word):
+     2  2  gatto
+     2  0  il
+     1  0  apre
+```
+
+The total; each band's count and its share of the total, rounded to a tenth of a percent; the words outside band 1 and their share; then every distinct word outside band 1, written normalized (`words.normalize`: lowercase, accents dropped) with its band and count, most frequent first, ties by word, then by band. Two written forms with the same normalization count as one word when they get the same band, and as two lines when they don't. The list is left out when every word is in band 1.
+
+It needs no server, OpenCode or Speechify, and makes no network call when `POSTILLA_DICT_DIR` holds exactly one `*.db`: it reads that build as it is, read-only, so it works offline but may be older than `dict/latest` (`publish` replaces it with the current one; so does emptying the directory). When the directory is missing or holds no `*.db` or more than one, it gets the current build the way `publish` does, which needs `POSTILLA_R2_ACCOUNT_ID`, `POSTILLA_R2_ACCESS_KEY_ID`, `POSTILLA_R2_SECRET_ACCESS_KEY` and `POSTILLA_R2_BUCKET` (and `POSTILLA_R2_ENDPOINT` when it isn't the account's); a missing one stops it with `<name>: required, no single dict.db in <dir>`. That download into the cache is the only thing it ever writes: never `story.json` or anything in the folder. Exit codes are those of the other commands: 0 with the report, 1 with one line on stderr (a `story.json` rule, the dictionary), 2 for a usage error.
 
 ### Retries
 
@@ -538,7 +561,7 @@ Everything comes from env, read and checked once at startup. A missing required 
 
 ### CLI
 
-[`cli.env.example`](../cli.env.example) lists every variable with its default. Copy it to `cli.env`, which git ignores. The CLI loads `cli.env` from the current directory when it is there; a variable already set in the environment wins over the file. Its lines are `KEY=value`, with no quotes or escapes (the same form as `.env`); blank lines and lines starting with `#` are skipped, and a line without `=` stops the command naming its line number. An empty value counts as missing.
+[`cli.env.example`](../cli.env.example) lists every variable with its default. "Required" is for `translate`, `narrate` and `publish`; `vocab` needs none of them with a single cached `dict.db`, and only the R2 ones without it ([`postilla vocab`](#postilla-vocab)). Copy it to `cli.env`, which git ignores. The CLI loads `cli.env` from the current directory when it is there; a variable already set in the environment wins over the file. Its lines are `KEY=value`, with no quotes or escapes (the same form as `.env`); blank lines and lines starting with `#` are skipped, and a line without `=` stops the command naming its line number. An empty value counts as missing.
 
 | Variable | Default | What it is |
 |---|---|---|
@@ -583,7 +606,7 @@ Integration tests through the public entry points only (see `.agents/rules/testi
 
 `test/golden/` holds golden files: three `.tilla` (narrated Italian, its Portuguese, a standalone story with the word rule's edge cases) and one body of each wire format, produced from fixed inputs. `test/tilla.zig`, `server_read.zig` and `server_write.zig` compare fresh output with them byte for byte; on a difference they write `<name>.candidate` next to the reference and fail, and the reference changes only by renaming a reviewed candidate over it. `zig build test-formats` (`tools/check_formats.py`, CI's `formats` job) parses every golden file with its `docs/formats/*.ksy` and requires the parse to end at the file's last byte, so the specs and the writer can't drift apart. The learner app's reader tests read the same `.tilla` files.
 
-The fakes of OpenCode, Speechify and R2 take a `chaos` seed: each request then draws a fault from `harness.Chaos` (a 503 with `Retry-After: 0`, an answer lost after the fake acted on the request, a slow answer, a dropped connection, a cut upload, a short body), the same faults for the same seed. `cli_translate.zig`, `cli_narrate.zig` and `cli_publish.zig` each run their command under three seeds derived from the runner's `--seed` and check the outcome a user sees: exit 0 or 1, `story.json` never half-written, a narration that matches its files, a story never half-published in the feed, and a clean rerun that converges.
+The fakes of OpenCode, Speechify and R2 take a `chaos` seed: each request then draws a fault from `harness.Chaos` (a 503 with `Retry-After: 0`, an answer lost after the fake acted on the request, a slow answer, a dropped connection, a cut upload, a short body), the same faults for the same seed. `cli_vocab.zig` runs `vocab` against a cached fixture `dict.db` with no other configuration; it calls no outside service, so it has no `chaos:` test (its download is `publish`'s, tested there). `cli_translate.zig`, `cli_narrate.zig` and `cli_publish.zig` each run their command under three seeds derived from the runner's `--seed` and check the outcome a user sees: exit 0 or 1, `story.json` never half-written, a narration that matches its files, a story never half-published in the feed, and a clean rerun that converges.
 
 `test/fuzz.zig` fuzzes the boundary parsers (`wire.parseStory`, `wire.StoryId.parse`, `wire.Reader.lang`) and the HTTP layer through the harness. `zig build test` replays each fuzz test's corpus; `zig build test -Dtest-file=test/fuzz.zig --fuzz=<runs>` fuzzes (the `fuzz` workflow runs 5M every Monday). SQLite and the audio codecs are static libraries, so the fuzzer's instrumentation stays out of their C code.
 

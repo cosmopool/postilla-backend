@@ -37,7 +37,7 @@ test "--help, -h and help print the full help to stdout and exit 0" {
         const r = try run(arena.allocator(), &tmp, &.{ "postilla", flag });
         try std.testing.expectEqual(0, r.code);
         try std.testing.expectEqualStrings("", r.err);
-        for ([_][]const u8{ "translate <folder>", "--force", "--redo <lang>", "narrate <folder>", "publish <folder>", "story.json", "cli.env", "POSTILLA_SERVER_URL", "POSTILLA_R2_BUCKET", "POSTILLA_MODERATION_THRESHOLD", "Exit codes" }) |part|
+        for ([_][]const u8{ "translate <folder>", "--force", "--redo <lang>", "narrate <folder>", "publish <folder>", "vocab <folder>", "story.json", "cli.env", "POSTILLA_SERVER_URL", "POSTILLA_R2_BUCKET", "POSTILLA_MODERATION_THRESHOLD", "Exit codes" }) |part|
             try std.testing.expect(std.mem.find(u8, r.out, part) != null);
     }
 }

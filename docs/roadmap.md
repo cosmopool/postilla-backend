@@ -13,6 +13,7 @@ What v1.0 has today, by spec section. Status: `done` · `partial` (what's missin
 | Files in R2 | done | Both public domains live; `dict/latest` and the 8 stories' files in both buckets, every `.tilla.gz` checked against its sha256 (2026-11-27). |
 | Endpoints (`GET /stories`, lists, `POST /stories`, `DELETE /stories/<id>`, `GET /version`) | done | Both feeds have the 8 stories, the same 16 records. |
 | The CLI (`translate`, `narrate`, `publish`) | done | `publish` ran against staging and production (2026-11-27). |
+| The CLI, `postilla vocab` | done | Slice "vocab report" (2026-12-01): words by NVdB band through `tilla.Bands`, shared with `band_words`. |
 | Database, Configuration, Process, Deployment, Tests | done | |
 
 ## Next slices
@@ -34,8 +35,9 @@ In order. A slice moves its rows to `in progress` when it starts.
    - both public domains in `infra/`, defaulting to the real names (done and applied 2026-11-27, `a47f02f`);
    - rotate both CLI R2 tokens (`tofu apply -replace=cloudflare_account_token.cli -replace=cloudflare_account_token.cli_staging`): their secrets were printed in a working session on 2026-11-27. Deferred by the owner. Until then, the local `cli.env` points its R2 lines at a `postilla-content` bucket with another key instead of Terraform's `postilla-stories`, so production `publish` takes Terraform's credentials from `tofu output cli_env` for each run until it's fixed.
 
-2. **postilla-content: publish `dict.db` from the build** ([content-handoff.md](content-handoff.md) §4). The 2026-11-27 upload was by hand; nothing publishes the next build yet.
-3. **postilla-content: `form_norm` and `word_norm` from the shared `words` module** (content-handoff.md §3). Changes the dictionary build, so `band_words` of stories published before it may differ from a later build's.
+2. **`postilla vocab`: the band report for adapting stories** (done 2026-12-01, slice "vocab report"): `postilla vocab <folder>` prints the Italian's words by band, the share outside band 1 and the words outside it, with the lookup `tilla.build` uses for `band_words` (now `tilla.Bands`). Offline with one cached `dict.db`. Found along the way: the production build (`dfae4ada…`) has a `form` row for the headword itself in only 16 of its 75,590 entries (*il*, *la*, *che*, *casa*, *legno*, *pezzo* have none; *legno* has only *legni* and *lignea*), so a word written as its headword counts as band 0 (band 0 is 57% of the first Pinocchio chapter's words) in `band_words` and in the app. Fixed in the postilla-content build on 2026-12-01 (every lemma is a form of itself; `corrections.tsv` gives NVdB bands to contractions and inflected forms the NVdB lists under another lemma); it reaches `band_words` and the app once slice 3 publishes that build.
+3. **postilla-content: publish `dict.db` from the build** ([content-handoff.md](content-handoff.md) §4). The 2026-11-27 upload was by hand; nothing publishes the next build yet.
+4. **postilla-content: `form_norm` and `word_norm` from the shared `words` module** (content-handoff.md §3). Changes the dictionary build, so `band_words` of stories published before it may differ from a later build's.
 
 ## v1.2: Drafts
 
