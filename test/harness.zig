@@ -307,9 +307,11 @@ pub const Proxy = struct {
     }
 };
 
-/// A fake of R2, path-style (`/<bucket>/<key>`): a PUT stores the object, a GET returns it
-/// or 404. It checks no signature (`cli_publish.zig` does). With a `chaos` seed each request
-/// draws a fault (`Chaos`), as `Proxy` does.
+/// A fake of every outside service at one base URL. R2, path-style (`/<bucket>/<key>`): a PUT
+/// stores the object, a GET returns it or 404, with no signature check (`cli_publish.zig`
+/// checks SigV4). OpenCode: Jev passes every text (P(none) 0.98), DeepSeek answers each
+/// sentence as `pt: <sentence>`. Speechify streams 100 ms of tone per word with a speech
+/// mark for each. With a `chaos` seed each request draws a fault (`Chaos`), as `Proxy` does.
 pub const Fake = struct {
     listener: Io.net.Server,
     task: Io.Future(Io.Cancelable!void),
@@ -424,6 +426,7 @@ pub const Fake = struct {
         const a = f.arena.allocator();
         try f.seen.append(a, .{ .method = got.method, .target = try a.dupe(u8, got.target) });
         if (fault == .unavailable) return .{ .service_unavailable, "" };
+        if (got.method == .POST) return .{ .ok, try outside(a, got) };
         switch (got.method) {
             .PUT => {
                 try f.objects.put(a, try a.dupe(u8, got.target), try a.dupe(u8, got.body));
@@ -434,6 +437,46 @@ pub const Fake = struct {
         }
     }
 };
+
+/// The answer of OpenCode or Speechify to `got`, by its path.
+fn outside(a: std.mem.Allocator, got: Received) ![]const u8 {
+    if (std.mem.endsWith(u8, got.target, "/systemone/v1/systemone"))
+        return "{\"answers\":{\"hate\":{\"probabilities\":{\"none\":0.98,\"homophobic\":0.004,\"racist\":0.004,\"sexist\":0.004,\"religious\":0.004,\"other_hate\":0.004}}}}";
+    if (std.mem.endsWith(u8, got.target, "/go/v1/chat/completions")) {
+        const chat = try std.json.parseFromSliceLeaky(struct { messages: []const struct { content: []const u8 } }, a, got.body, .{ .ignore_unknown_fields = true });
+        const user = try std.json.parseFromSliceLeaky(struct { sentences: []const []const u8 }, a, chat.messages[1].content, .{ .ignore_unknown_fields = true });
+        const out = try a.alloc([]const u8, user.sentences.len);
+        for (out, user.sentences) |*o, sentence| o.* = try std.fmt.allocPrint(a, "pt: {s}", .{sentence});
+        const content = try std.json.Stringify.valueAlloc(a, out, .{});
+        return std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .message = .{ .role = "assistant", .content = content } }} }, .{});
+    }
+    if (std.mem.endsWith(u8, got.target, "/v1/audio/stream/with-timestamps")) {
+        const input = (try std.json.parseFromSliceLeaky(struct { input: []const u8 }, a, got.body, .{ .ignore_unknown_fields = true })).input;
+        // Each word: its code-point offsets in the input, and 100 ms (4800 samples at 48 kHz).
+        var marks: Io.Writer.Allocating = .init(a);
+        var samples: std.ArrayList(i16) = .empty;
+        var cp: usize = 0;
+        var start: ?usize = null;
+        var k: u32 = 0;
+        for (input, 0..) |b, i| {
+            const space = b == ' ' or b == '\n';
+            if (!space and start == null) start = cp;
+            if (start != null and (space or i == input.len - 1)) {
+                const end = if (space) cp else cp + 1;
+                try marks.writer.print("{s}{{\"type\":\"word\",\"start\":{d},\"end\":{d},\"start_time\":{d},\"end_time\":{d},\"value\":\"w\"}}", .{ if (k == 0) "" else ",", start.?, end, k * 100, k * 100 + 90 });
+                for (0..4800) |n| try samples.append(a, @intCast(@as(i32, @intCast(n % 96)) * 200 - 9600));
+                start = null;
+                k += 1;
+            }
+            if (b & 0xc0 != 0x80) cp += 1;
+        }
+        const pcm = std.mem.sliceAsBytes(samples.items);
+        const audio = try a.alloc(u8, std.base64.standard.Encoder.calcSize(pcm.len));
+        _ = std.base64.standard.Encoder.encode(audio, pcm);
+        return std.fmt.allocPrint(a, "event: speech.chunk\ndata: {{\"type\":\"speech.chunk\",\"audio\":\"{s}\",\"speech_marks\":[{s}]}}\n\nevent: speech.done\ndata: {{\"type\":\"speech.done\"}}\n\n", .{ audio, marks.written() });
+    }
+    return error.UnknownPath;
+}
 
 /// CONTRACT.md's `dict.db` schema with a few words, as the content build ships it.
 const dict_sql =

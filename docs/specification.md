@@ -290,6 +290,7 @@ postilla publish   <folder>                             build the .tilla files, 
 postilla vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
 postilla lists push                                     upload stories/lists.json's missing or changed entries
 postilla promote   <folder>...                          publish to production exactly what staging has
+postilla ship      <folder>...                          translate, narrate and publish what each folder lacks
 ```
 
 Every command but `promote` also takes `--staging`, anywhere after the command name ([Staging and production](#staging-and-production)).
@@ -509,6 +510,16 @@ The CLI writes one `.tilla` per translation ([tilla.md](tilla.md)): the story-le
 
 Once every `.tilla` is built, it sends the catalogue's `PUT`s ([Catalogue](#catalogue)), then uploads every translation's `.tilla.gz`, `.opus` and `.flac` to R2 under the keys in [Files in R2](#files-in-r2). Keys are content-addressed, so uploading a file that is already there writes the same bytes again. They go up one at a time, every `.tilla.gz` first, then the audio, each printed as `uploaded <key>` once R2 has it; an upload that fails after its retries stops the command naming the key, before `POST /stories`. Last, after every file is in R2, it sends `POST /stories` with every translation's `lang` and `sha256`, and the server takes the cursors, then prints `published <id>`. A non-200 answer is printed with the server's reason line and the command exits 1. A 409 for a missing published translation means the folder lacks a language the story was published in: add it back.
 
+### `postilla ship`
+
+`postilla ship [--staging] <folder>...` takes each folder as far as it can go, running only what is missing, in order, through the same code as the commands themselves:
+
+1. `translate`, when a language with `translate` 1 is missing from `translations` (otherwise it does nothing, as `translate` itself; `--force` and `--redo` aren't available here).
+2. `narrate`, of each language with `target` 1 whose `audio` is missing, whose `text_sha256` no longer matches its text, or whose `.opus` or `.flac` isn't in the folder; a target whose narration is current is skipped, and with none to do nothing is sent.
+3. `publish`, always: a republish that changes nothing moves no cursor ([Cursor](#cursor)).
+
+It prints `ship <folder>` before each folder, then what each step prints. There is no pause for listening: the review place is staging, so the intended flow is `ship --staging`, then `promote` once the story is checked there. A step that fails stops that folder with its usual one line, and `ship` goes on with the next folder; the exit code is 1 when any folder failed. It needs what the three commands need.
+
 ### `postilla vocab`
 
 Prints how much of the Italian is outside the NVdB vocabolario fondamentale, for adapting a text to a level before publishing it. It checks `story.json` by the same rules as the other commands, then counts every word of the `it` translation's sentences (the word rule in [tilla.md, Words](tilla.md#words)) by band with `tilla.Bands`, the lookup `tilla.build` uses for `band_words` ([Vocabulary coverage](#vocabulary-coverage)), so its counts are the `band_words` that `publish` would write with the same `dict.db` and the app shows. Title and subtitle aren't counted, as in `band_words`. It prints to stdout:
@@ -667,7 +678,7 @@ Integration tests through the public entry points only (see `.agents/rules/testi
 
 The fakes of OpenCode, Speechify and R2 take a `chaos` seed: each request then draws a fault from `harness.Chaos` (a 503 with `Retry-After: 0`, an answer lost after the fake acted on the request, a slow answer, a dropped connection, a cut upload, a short body), the same faults for the same seed. `cli_vocab.zig` runs `vocab` against a cached fixture `dict.db` with no other configuration; it calls no outside service, so it has no `chaos:` test (its download is `publish`'s, tested there). `cli_translate.zig`, `cli_narrate.zig` and `cli_publish.zig` each run their command under three seeds derived from the runner's `--seed` and check the outcome a user sees: exit 0 or 1, `story.json` never half-written, a narration that matches its files, a story never half-published in the feed, and a clean rerun that converges.
 
-The commands that talk to more than one server run in a `harness.Desk`: a production and a staging server, each behind a `harness.Proxy` (the CLI's `POSTILLA_SERVER_URL`, which forwards every request and, with a seed, draws the same `harness.Chaos` faults for the server's answers; `down` makes it a server that answers nothing but 503s), one `harness.Fake` for R2 that holds both story buckets with a fixture `dict.db`, and a temp current directory with `cli.env` (production) and `cli.staging.env` (staging). `cli_lists.zig` runs `lists push` and a `publish` that lists its author there, and `cli_promote.zig` `--staging` and `promote`, each with a `chaos:` test that faults the servers and R2.
+The commands that talk to more than one server run in a `harness.Desk`: a production and a staging server, each behind a `harness.Proxy` (the CLI's `POSTILLA_SERVER_URL`, which forwards every request and, with a seed, draws the same `harness.Chaos` faults for the server's answers; `down` makes it a server that answers nothing but 503s), one `harness.Fake` for R2 that holds both story buckets with a fixture `dict.db`, and a temp current directory with `cli.env` (production) and `cli.staging.env` (staging). `cli_lists.zig` runs `lists push` and a `publish` that lists its author there, `cli_promote.zig` `--staging` and `promote`, and `cli_ship.zig` `ship` (the `Fake` also answers as Jev, DeepSeek and Speechify), each with a `chaos:` test that faults the servers and the outside services.
 
 `test/fuzz.zig` fuzzes the boundary parsers (`wire.parseStory`, `wire.StoryId.parse`, `wire.Reader.lang`) and the HTTP layer through the harness. `zig build test` replays each fuzz test's corpus; `zig build test -Dtest-file=test/fuzz.zig --fuzz=<runs>` fuzzes (the `fuzz` workflow runs 5M every Monday). SQLite and the audio codecs are static libraries, so the fuzzer's instrumentation stays out of their C code.
 

@@ -17,7 +17,7 @@ What v1.0 has today, by spec section. Status: `done` · `partial` (what's missin
 | The CLI, `postilla vocab` | done | Slice "vocab report" (2026-12-01): words by NVdB band through `tilla.Bands`, shared with `band_words`. |
 | Lists without SSH: `PUT /authors/<id>`, `/genres/<id>`, `/tags/<id>`; the catalogue (`stories/lists.json`), `publish` creating the story's entries, `postilla lists push` | done | Slice 5, piece 1. Not on either server until a release with the `PUT`s is deployed; until then `publish` of a story whose author, genre or tag the server lacks (La Lupa's `verga`) fails at its `PUT` with 404. |
 | `--staging`, `postilla promote` | done | Slice 5, piece 2. |
-| `postilla ship` | not started | Slice 5, piece 3. |
+| `postilla ship` | done | Slice 5, piece 3. |
 | `postilla status` | not started | Slice 5, piece 4. |
 | Database, Configuration, Process, Deployment, Tests | done | |
 
@@ -46,7 +46,7 @@ In order. A slice moves its rows to `in progress` when it starts.
 5. **Publishing without SSH or juggling env files** (2026-12-02), in four pieces:
    1. lists without SSH (done): the list `PUT`s on the server, the catalogue `stories/lists.json` (the startup rows plus `verga`), `publish` sending the story's missing or renamed entries before any upload, `postilla lists push`. Left to the owner: tag and deploy a release with the `PUT`s to staging, then production, before publishing La Lupa; then `postilla lists push` on each.
    2. `--staging` on every command that talks to a server or R2, and `postilla promote` (production gets exactly what staging has) (done). Left to the owner: a `cli.staging.env` with staging's values (`tofu output -raw cli_env_staging` plus the OpenCode and Speechify lines).
-   3. `postilla ship`: not started.
+   3. `postilla ship` (done): translate, stale narrations and publish per folder, going on past a failed folder.
    4. `postilla status`: not started.
 
 ## v1.2: Drafts

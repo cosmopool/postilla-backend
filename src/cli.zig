@@ -22,6 +22,7 @@ const usage =
     \\  vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
     \\  lists push                                     upload stories/lists.json's missing or changed entries
     \\  promote   <folder>...                          publish to production exactly what staging has
+    \\  ship      <folder>...                          translate, narrate and publish what each folder lacks
     \\
     \\Run `postilla --help` for what each command does, the story folder and the configuration.
     \\
@@ -94,6 +95,14 @@ const help =
     \\      environment), staging's server from POSTILLA_SERVER_URL in
     \\      ./cli.staging.env. A refused folder doesn't stop the next one; the exit
     \\      code is 1 if any failed.
+    \\
+    \\  ship <folder>...
+    \\      For each folder, runs only what is missing, in order: translate when a
+    \\      language with translate 1 is missing; narrate each target whose audio is
+    \\      missing, no longer matches its text, or lacks its .opus or .flac; then
+    \\      publish. It doesn't stop for listening: review on staging (ship --staging,
+    \\      then promote). A folder that fails stops at that step with its line, and
+    \\      ship goes on with the next; the exit code is 1 if any failed.
     \\
     \\  --staging
     \\      On every command but promote: read ./cli.staging.env instead of
@@ -187,7 +196,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     const n = folders.items.len;
     ok = ok and switch (cmd) {
         .lists => n == 0,
-        .promote => n >= 1,
+        .promote, .ship => n >= 1,
         else => n == 1,
     };
     if (!ok) {
@@ -197,6 +206,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     const done = switch (cmd) {
         .lists => listsPush(io, arena, env, cwd, &out.interface, o.staging),
         .promote => promote(io, arena, env, cwd, folders.items, &out.interface),
+        .ship => ship(io, arena, env, cwd, folders.items, &out.interface, o.staging),
         else => command(io, arena, env, cwd, folders.items[0], &out.interface, cmd, o),
     };
     return done catch |err| switch (err) {
@@ -205,7 +215,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     };
 }
 
-const Command = enum { none, translate, narrate, publish, vocab, lists, promote };
+const Command = enum { none, translate, narrate, publish, vocab, lists, promote, ship };
 
 /// What a command's flags ask for.
 const Options = struct {
@@ -214,6 +224,8 @@ const Options = struct {
     /// translate: `--force`, `--redo <lang>`.
     force: bool = false,
     redo: []const u8 = "",
+    /// narrate, for ship: skip a language whose narration matches its text and has its files.
+    stale_only: bool = false,
     /// publish, for promote: the staging server whose feed must have every translation as built.
     staging_url: []const u8 = "",
 };
@@ -398,6 +410,26 @@ fn promote(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
             else => fail(w, "promote {s}: {t}", .{ folder, err }),
         };
         failed = failed or code != 0;
+    }
+    return @intFromBool(failed);
+}
+
+/// `postilla ship [--staging] <folder>...` (specification.md): for each folder, `translate`
+/// (which does nothing when no language is missing), `narrate` of the stale targets only, then
+/// `publish`, stopping the folder at the first step that fails and going on with the next.
+fn ship(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folders: []const []const u8, w: *Io.Writer, staging: bool) !u8 {
+    var failed = false;
+    for (folders) |folder| {
+        try w.print("ship {s}\n", .{folder});
+        for ([_]Command{ .translate, .narrate, .publish }) |step| {
+            const code = command(io, a, env, cwd, folder, w, step, .{ .staging = staging, .stale_only = true }) catch |err| switch (err) {
+                error.Reported => 1,
+                else => fail(w, "{t}: {t}", .{ step, err }),
+            };
+            if (code == 0) continue;
+            failed = true;
+            break;
+        }
     }
     return @intFromBool(failed);
 }
@@ -703,6 +735,14 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
                 try starts.append(a, try std.unicode.utf8CountCodepoints(input.written()));
                 try input.writer.writeAll(s);
             };
+            if (opts.stale_only and t.audio != null) {
+                var sha: [32]u8 = undefined;
+                Sha256.hash(input.written(), &sha, .{});
+                const opus = try std.fmt.allocPrint(a, "{s}.opus", .{lang});
+                const flac = try std.fmt.allocPrint(a, "{s}.flac", .{lang});
+                const files = if (dir.access(io, opus, .{})) |_| if (dir.access(io, flac, .{})) |_| true else |_| false else |_| false;
+                if (files and std.mem.eql(u8, t.audio.?.text_sha256, &std.fmt.bytesToHex(sha, .lower))) continue;
+            }
             const voice = voices.get(lang).?;
             const body = try std.json.Stringify.valueAlloc(a, .{ .input = input.written(), .voice_id = voice[0], .model = "simba-3.5", .language = voice[1], .output_format = "pcm_48000", .options = .{ .loudness_normalization = true } }, .{});
 
