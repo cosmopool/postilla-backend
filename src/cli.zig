@@ -14,13 +14,14 @@ const outbound = @import("outbound.zig");
 const words = @import("words");
 
 const usage =
-    \\usage: postilla <command> <folder>
+    \\usage: postilla <command> <folder> [--staging]
     \\
     \\  translate <folder> [--force] [--redo <lang>]   moderate the Italian, translate the missing languages
     \\  narrate   <folder>                             narrate every language with target 1
     \\  publish   <folder>                             build the .tilla files, upload to R2, POST /stories
     \\  vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
     \\  lists push                                     upload stories/lists.json's missing or changed entries
+    \\  promote   <folder>...                          publish to production exactly what staging has
     \\
     \\Run `postilla --help` for what each command does, the story folder and the configuration.
     \\
@@ -31,14 +32,14 @@ const help =
     \\postilla: moderate, translate, narrate, publish and check one Postilla story.
     \\
     \\Usage:
-    \\  postilla <command> <folder> [options]
+    \\  postilla <command> <folder> [options] [--staging]
     \\  postilla --help
     \\  postilla --version   the latest git tag and full commit hash it was built from
     \\
-    \\Every command works on one story folder. It reads <folder>/story.json, checks it
-    \\(the story.json rules in the spec), and writes its results back there, so any
-    \\step can be rerun on its own and you can read and edit the files between steps.
-    \\Keep the story folders in git. vocab never writes the folder.
+    \\Every story command works on story folders. It reads <folder>/story.json,
+    \\checks it (the story.json rules in the spec), and writes its results back
+    \\there, so any step can be rerun on its own and you can read and edit the files
+    \\between steps. Keep the story folders in git. vocab never writes the folder.
     \\
     \\Commands:
     \\  translate <folder> [--force] [--redo <lang>]
@@ -85,6 +86,21 @@ const help =
     \\      lacks, or names otherwise, with PUT. Needs only POSTILLA_SERVER_URL and
     \\      POSTILLA_AUTHOR_TOKEN.
     \\
+    \\  promote <folder>...
+    \\      For each folder, builds the .tilla files as publish does and checks that
+    \\      staging's feed has every translation published with the same sha256
+    \\      ("not on staging", "differs from staging"), then publishes it to
+    \\      production. Production's configuration comes from ./cli.env (and the
+    \\      environment), staging's server from POSTILLA_SERVER_URL in
+    \\      ./cli.staging.env. A refused folder doesn't stop the next one; the exit
+    \\      code is 1 if any failed.
+    \\
+    \\  --staging
+    \\      On every command but promote: read ./cli.staging.env instead of
+    \\      ./cli.env, so the command talks to staging's server, bucket and dict
+    \\      cache. The intended flow is publish --staging, check the app against
+    \\      staging, then promote.
+    \\
     \\Story folder:
     \\  story.json             the story: header fields, every translation,
     \\                         moderation scores, narration times
@@ -92,8 +108,9 @@ const help =
     \\  ../lists.json          the catalogue: every genre, tag and author with its names
     \\
     \\Configuration:
-    \\  Read from the environment, then from ./cli.env (KEY=value lines, # comments);
-    \\  a variable set in the environment wins. See cli.env.example.
+    \\  Read from the environment, then from ./cli.env, or ./cli.staging.env with
+    \\  --staging (KEY=value lines, # comments); a variable set in the environment
+    \\  wins. See cli.env.example.
     \\  Required (vocab needs none of them with a cached dict.db, else only R2's):
     \\    POSTILLA_SERVER_URL            base URL of postilla-server
     \\    POSTILLA_AUTHOR_TOKEN          the server's token, for POST /stories and the list PUTs
@@ -154,7 +171,9 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     }
     while (ok and i < args.len) : (i += 1) {
         const arg = args[i];
-        if (cmd == .translate and !o.force and std.mem.eql(u8, arg, "--force")) {
+        if (cmd != .promote and !o.staging and std.mem.eql(u8, arg, "--staging")) {
+            o.staging = true;
+        } else if (cmd == .translate and !o.force and std.mem.eql(u8, arg, "--force")) {
             o.force = true;
         } else if (cmd == .translate and o.redo.len == 0 and std.mem.eql(u8, arg, "--redo") and i + 1 < args.len) {
             i += 1;
@@ -165,29 +184,44 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
             ok = false;
         };
     }
-    ok = ok and folders.items.len == @as(usize, if (cmd == .lists) 0 else 1);
+    const n = folders.items.len;
+    ok = ok and switch (cmd) {
+        .lists => n == 0,
+        .promote => n >= 1,
+        else => n == 1,
+    };
     if (!ok) {
         out.interface.writeAll(usage) catch {};
         return 2;
     }
-    const done = if (cmd == .lists)
-        listsPush(io, arena, env, cwd, &out.interface)
-    else
-        command(io, arena, env, cwd, folders.items[0], &out.interface, cmd, o);
+    const done = switch (cmd) {
+        .lists => listsPush(io, arena, env, cwd, &out.interface, o.staging),
+        .promote => promote(io, arena, env, cwd, folders.items, &out.interface),
+        else => command(io, arena, env, cwd, folders.items[0], &out.interface, cmd, o),
+    };
     return done catch |err| switch (err) {
         error.Reported => 1,
         else => fail(&out.interface, "{s}: {t}", .{ args[1], err }),
     };
 }
 
-const Command = enum { none, translate, narrate, publish, vocab, lists };
+const Command = enum { none, translate, narrate, publish, vocab, lists, promote };
 
 /// What a command's flags ask for.
 const Options = struct {
+    /// `--staging`: `./cli.staging.env` instead of `./cli.env`.
+    staging: bool = false,
     /// translate: `--force`, `--redo <lang>`.
     force: bool = false,
     redo: []const u8 = "",
+    /// publish, for promote: the staging server whose feed must have every translation as built.
+    staging_url: []const u8 = "",
 };
+
+/// The configuration file `--staging` picks.
+fn envFile(staging: bool) []const u8 {
+    return if (staging) "cli.staging.env" else "cli.env";
+}
 
 /// Prints one line naming what failed; returns exit code 1.
 fn fail(w: *Io.Writer, comptime format: []const u8, args: anytype) u8 {
@@ -310,10 +344,68 @@ fn putAll(io: Io, a: Allocator, server_url: []const u8, token: []const u8, puts:
     }
 }
 
+/// What a server's feed says of one translation: `change` (1 published, 2 removed) and the
+/// sha256 of its `.tilla`.
+const Published = struct { change: u8 = 0, sha256: [32]u8 = @splat(0) };
+
+/// A feed by story id and language: the 16 bytes of the id, then the 8 of the `lang`.
+const Feed = std.AutoArrayHashMapUnmanaged([24]u8, Published);
+
+fn feedKey(id: wire.StoryId, lang: wire.Lang) [24]u8 {
+    return id.bytes ++ lang.bytes;
+}
+
+/// `GET /stories` on `url` for `langs`, 4 languages to a request: every translation in it. A
+/// failure sets `why` to the error or the status and reason line.
+fn getFeed(io: Io, a: Allocator, url: []const u8, langs: []const []const u8, why: *[]const u8) !Feed {
+    var feed: Feed = .empty;
+    var at: usize = 0;
+    while (at < langs.len) : (at += 4) {
+        const query = try std.mem.join(a, ",", langs[at..@min(at + 4, langs.len)]);
+        const res = outbound.request(io, a, .{}, .GET, try std.fmt.allocPrint(a, "{s}/stories?lang={s}", .{ url, query }), &.{}, "", "") catch |err| {
+            why.* = @errorName(err);
+            return error.Failed;
+        };
+        if (res.status != .ok) {
+            why.* = try std.fmt.allocPrint(a, "{d} {s}", .{ @backingInt(res.status), std.mem.trimEnd(u8, res.body, "\n") });
+            return error.Failed;
+        }
+        var r: wire.Reader = .{ .buf = res.body };
+        why.* = "not a FEED body";
+        r.header("FEED") catch return error.Failed;
+        for (0..r.int(u32) catch return error.Failed) |_| {
+            const key = (r.bytes(24) catch return error.Failed)[0..24].*;
+            const change = r.int(u8) catch return error.Failed;
+            try feed.put(a, key, .{ .change = change, .sha256 = (r.bytes(32) catch return error.Failed)[0..32].* });
+            _ = r.int(u32) catch return error.Failed;
+        }
+    }
+    return feed;
+}
+
+/// `postilla promote <folder>...` (specification.md): `publish` to production of each
+/// folder, refused unless staging's feed has every translation as built here.
+fn promote(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folders: []const []const u8, w: *Io.Writer) !u8 {
+    // Staging's server is the one in cli.staging.env; the environment speaks for production.
+    var staging_env: std.process.Environ.Map = .init(a);
+    try loadEnv(io, a, cwd, "cli.staging.env", &staging_env, w);
+    const staging_url = staging_env.get("POSTILLA_SERVER_URL") orelse "";
+    if (staging_url.len == 0) return reported(w, "cli.staging.env: POSTILLA_SERVER_URL: required", .{});
+    var failed = false;
+    for (folders) |folder| {
+        const code = command(io, a, env, cwd, folder, w, .publish, .{ .staging_url = staging_url }) catch |err| switch (err) {
+            error.Reported => 1,
+            else => fail(w, "promote {s}: {t}", .{ folder, err }),
+        };
+        failed = failed or code != 0;
+    }
+    return @intFromBool(failed);
+}
+
 /// `postilla lists push` (specification.md): every genre, tag and author in
 /// `stories/lists.json` that the server lacks, or names otherwise, goes up with `PUT`.
-fn listsPush(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, w: *Io.Writer) !u8 {
-    try loadEnv(io, a, cwd, "cli.env", env, w);
+fn listsPush(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, w: *Io.Writer, staging: bool) !u8 {
+    try loadEnv(io, a, cwd, envFile(staging), env, w);
     for ([_][]const u8{ "POSTILLA_SERVER_URL", "POSTILLA_AUTHOR_TOKEN" }) |name|
         if (@as([]const u8, env.get(name) orelse "").len == 0) return reported(w, "{s}: required", .{name});
     const server_url = env.get("POSTILLA_SERVER_URL").?;
@@ -379,12 +471,13 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
     const narrate = cmd == .narrate;
     const force = opts.force;
     const redo = opts.redo;
-    try loadEnv(io, a, cwd, "cli.env", env, w);
+    try loadEnv(io, a, cwd, envFile(opts.staging), env, w);
     for ([_][]const u8{
         "POSTILLA_SERVER_URL",    "POSTILLA_AUTHOR_TOKEN",     "POSTILLA_OPENCODE_KEY",         "POSTILLA_SPEECHIFY_KEY",
         "POSTILLA_R2_ACCOUNT_ID", "POSTILLA_R2_ACCESS_KEY_ID", "POSTILLA_R2_SECRET_ACCESS_KEY", "POSTILLA_R2_BUCKET",
     }) |name| if (cmd != .vocab and @as([]const u8, env.get(name) orelse "").len == 0) return fail(w, "{s}: required", .{name});
     const server_url = env.get("POSTILLA_SERVER_URL") orelse "";
+    if (opts.staging_url.len > 0 and std.mem.eql(u8, opts.staging_url, server_url)) return fail(w, "promote: POSTILLA_SERVER_URL is staging's", .{});
     const endpoint = env.get("POSTILLA_R2_ENDPOINT") orelse "";
     if (endpoint.len > 0 and std.mem.find(u8, endpoint, "://") == null) return fail(w, "POSTILLA_R2_ENDPOINT: not a URL", .{});
     const opencode_env = env.get("POSTILLA_OPENCODE_URL") orelse "";
@@ -736,11 +829,24 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
     body.header("STRY");
     body.bytes(&id.bytes);
     body.int(u8, @intCast(inputs.items.len));
+    var shas: std.ArrayList([32]u8) = .empty;
     for (inputs.items) |*in| {
         const built = tilla.build(a, in.*, dict) catch |err| return fail(w, "{s}.tilla: {t} (dict.db {s})", .{ in.lang.text(), err, dict });
         try uploads.append(a, .{ try std.fmt.allocPrint(a, "stories/{s}/{s}/{s}.tilla.gz", .{ &id.text(), in.lang.text(), &std.fmt.bytesToHex(built.sha256, .lower) }), built.gz });
+        try shas.append(a, built.sha256);
         body.bytes(&in.lang.bytes);
         body.bytes(&built.sha256);
+    }
+    if (opts.staging_url.len > 0) {
+        // promote: staging has every translation published, as built here.
+        var why: []const u8 = "";
+        const staging = getFeed(io, a, opts.staging_url, translations.keys(), &why) catch |err|
+            return if (err == error.Failed) fail(w, "staging: GET /stories: {s}", .{why}) else err;
+        for (inputs.items, shas.items) |*in, sha| {
+            const got = staging.get(feedKey(id, in.lang)) orelse Published{};
+            if (got.change != 1) return fail(w, "{s}: not on staging, run publish --staging", .{in.lang.text()});
+            if (!std.mem.eql(u8, &got.sha256, &sha)) return fail(w, "{s}: differs from staging, run publish --staging", .{in.lang.text()});
+        }
     }
     try uploads.appendSlice(a, audio.items);
     try putAll(io, a, server_url, env.get("POSTILLA_AUTHOR_TOKEN").?, puts.items, w);

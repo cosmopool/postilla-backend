@@ -107,12 +107,14 @@ tofu output -raw cli_env
 ```
 
 Staging's go in `cli.staging.env` (git-ignored), with the OpenCode and Speechify lines
-copied from `cli.env`. The CLI reads `./cli.env`, and the environment wins over it, so
-loading `cli.staging.env` into the environment points one command at staging:
+copied from `cli.env`. The CLI reads `./cli.env`, or `./cli.staging.env` with `--staging`
+(the environment wins over either), and `promote` reads both (specification.md, Staging
+and production):
 
 ```bash
 tofu output -raw cli_env_staging
-env $(grep -v '^#' cli.staging.env) postilla publish …   # bash; in fish: env (grep -v '^#' cli.staging.env) …
+postilla publish --staging stories/…    # staging's server and bucket
+postilla promote stories/…              # production, once staging has the same files
 ```
 
 postilla-content's `release` workflow publishes the dictionary with its own keys, one per
