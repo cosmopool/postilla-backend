@@ -1,0 +1,32 @@
+{
+  "genres": {
+    "classici": {"it": "Classici", "pt_br": "Clássicos", "en": "Classics"},
+    "famiglia": {"it": "Famiglia", "pt_br": "Família", "en": "Family"},
+    "lettere": {"it": "Lettere", "pt_br": "Cartas", "en": "Letters"},
+    "mistero": {"it": "Mistero", "pt_br": "Mistério", "en": "Mystery"},
+    "quotidiano": {"it": "Quotidiano", "pt_br": "Cotidiano", "en": "Everyday"},
+    "racconto": {"it": "Racconto", "pt_br": "Conto", "en": "Short story"},
+    "viaggio": {"it": "Viaggio", "pt_br": "Viagem", "en": "Travel"}
+  },
+  "tags": {
+    "caffe": {"it": "Caffè", "pt_br": "Café", "en": "Coffee"},
+    "casa": {"it": "Casa", "pt_br": "Casa", "en": "Home"},
+    "cibo": {"it": "Cibo", "pt_br": "Comida", "en": "Food"},
+    "citta": {"it": "Città", "pt_br": "Cidade", "en": "City"},
+    "cucina": {"it": "Cucina", "pt_br": "Cozinha", "en": "Cooking"},
+    "emilia-romagna": {"it": "Emilia-Romagna", "pt_br": "Emília-Romanha", "en": "Emilia-Romagna"},
+    "famiglia": {"it": "Famiglia", "pt_br": "Família", "en": "Family"},
+    "mercato": {"it": "Mercato", "pt_br": "Mercado", "en": "Market"},
+    "nonna": {"it": "Nonna", "pt_br": "Nonna", "en": "Grandma"},
+    "notte": {"it": "Notte", "pt_br": "Noite", "en": "Night"},
+    "segreto": {"it": "Segreto", "pt_br": "Segredo", "en": "Secret"},
+    "sicilia": {"it": "Sicilia", "pt_br": "Sicília", "en": "Sicily"},
+    "treno": {"it": "Treno", "pt_br": "Trem", "en": "Train"},
+    "trieste": {"it": "Trieste", "pt_br": "Trieste", "en": "Trieste"},
+    "vicini": {"it": "Vicini", "pt_br": "Vizinhos", "en": "Neighbours"}
+  },
+  "authors": {
+    "collodi": "Carlo Collodi",
+    "verga": "Giovanni Verga"
+  }
+}

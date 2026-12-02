@@ -1,5 +1,5 @@
-//! postilla-server: the feed, the lists, `POST /stories` and `DELETE /stories/<id>`
-//! (specification.md, Endpoints). Every connection runs as its own concurrent task on
+//! postilla-server: the feed, the lists and their `PUT`s, `POST /stories` and
+//! `DELETE /stories/<id>` (specification.md, Endpoints). Every connection runs as its own concurrent task on
 //! `std.Io.Threaded`, so one OS thread per connection, with its own SQLite connection.
 
 const std = @import("std");
@@ -178,7 +178,12 @@ fn route(request: *std.http.Server.Request, d: db.Db, token: []const u8) !void {
         if (std.mem.eql(u8, path, "/languages")) return list(request, d, "LANG", "SELECT id, name, target, translate, count(*) OVER (), 7 + sum(10 + octet_length(id) + octet_length(name)) OVER () FROM language ORDER BY id");
     }
     const post = request.head.method == .POST and std.mem.eql(u8, path, "/stories");
-    if (post or request.head.method == .DELETE and std.mem.startsWith(u8, path, "/stories/") and std.mem.indexOfScalar(u8, path[9..], '/') == null) {
+    // `PUT /authors/<id>`, `/genres/<id>` or `/tags/<id>`: which list, and the id.
+    var row: ?*const Row = null;
+    if (request.head.method == .PUT) for (&list_rows) |*r| {
+        if (std.mem.startsWith(u8, path, r.prefix) and std.mem.indexOfScalar(u8, path[r.prefix.len..], '/') == null) row = r;
+    };
+    if (post or row != null or request.head.method == .DELETE and std.mem.startsWith(u8, path, "/stories/") and std.mem.indexOfScalar(u8, path[9..], '/') == null) {
         // A write's connection closes after its answer, so a refused body is never read.
         request.head.keep_alive = false;
         var given: []const u8 = "";
@@ -189,9 +194,73 @@ fn route(request: *std.http.Server.Request, d: db.Db, token: []const u8) !void {
         std.crypto.hash.sha2.Sha256.hash(if (std.ascii.startsWithIgnoreCase(given, "bearer ")) given[7..] else "", &digests[0], .{});
         std.crypto.hash.sha2.Sha256.hash(token, &digests[1], .{});
         if (!std.crypto.timing_safe.eql([32]u8, digests[0], digests[1])) return request.respond("", .{ .status = .unauthorized });
+        if (row) |r| return putRow(request, d, r, path[r.prefix.len..]);
         return if (post) publish(request, d) else remove(request, d, path[9..]);
     }
     return reason(request, .not_found, "not found\n");
+}
+
+/// A list `PUT /<list>/<id>` writes (specification.md, `PUT /authors/<id>`, `PUT /genres/<id>`,
+/// `PUT /tags/<id>`): its path prefix, body magic, the body's name fields, the insert that
+/// returns a row only when it created one, and the update for an id already there.
+const Row = struct { prefix: []const u8, magic: *const [4]u8, fields: []const []const u8, insert: [:0]const u8, update: [:0]const u8 };
+
+const list_rows = [_]Row{
+    .{
+        .prefix = "/authors/",
+        .magic = "AUTP",
+        .fields = &.{"name"},
+        .insert = "INSERT INTO author (id, name) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING RETURNING 1",
+        .update = "UPDATE author SET name = ?2 WHERE id = ?1",
+    },
+    .{
+        .prefix = "/genres/",
+        .magic = "GNRP",
+        .fields = &.{ "it", "pt_br", "en" },
+        .insert = "INSERT INTO genre (id, it, pt_br, en) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING RETURNING 1",
+        .update = "UPDATE genre SET it = ?2, pt_br = ?3, en = ?4 WHERE id = ?1",
+    },
+    .{
+        .prefix = "/tags/",
+        .magic = "TAGP",
+        .fields = &.{ "it", "pt_br", "en" },
+        .insert = "INSERT INTO tag (id, it, pt_br, en) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING RETURNING 1",
+        .update = "UPDATE tag SET it = ?2, pt_br = ?3, en = ?4 WHERE id = ?1",
+    },
+};
+
+/// `PUT /authors/<id>`, `/genres/<id>`, `/tags/<id>`: checks the id, reads and parses the
+/// body, then creates the row (201) or updates its names (200) in one transaction.
+fn putRow(request: *std.http.Server.Request, d: db.Db, row: *const Row, id: []const u8) !void {
+    if (!wire.isListId(id)) return reason(request, .bad_request, "id: not 1 to 64 of a-z, 0-9 and -\n");
+    const len = request.head.content_length orelse return reason(request, .bad_request, "body: length required\n");
+    var buf: [wire.names_max]u8 = undefined;
+    if (len > buf.len) return reason(request, .bad_request, "body: too large\n");
+    const body = buf[0..@intCast(len)];
+    try (try request.readerExpectContinue(&.{})).readSliceAll(body);
+    var names: [3][]const u8 = undefined;
+    var field: usize = 0;
+    var message: [64]u8 = undefined;
+    wire.parseNames(body, row.magic, names[0..row.fields.len], &field) catch |err| return reason(request, .bad_request, switch (err) {
+        error.BadMagic => "body: bad magic\n",
+        error.BadVersion => "body: bad version\n",
+        error.WrongLength => "body: wrong length\n",
+        error.BadUtf8 => try std.fmt.bufPrint(&message, "{s}: not UTF-8\n", .{row.fields[field]}),
+        error.EmptyName => try std.fmt.bufPrint(&message, "{s}: empty\n", .{row.fields[field]}),
+    });
+    try d.exec("BEGIN IMMEDIATE");
+    defer if (c.sqlite3_get_autocommit(d.handle) == 0) d.exec("ROLLBACK") catch {};
+    var created = false;
+    for ([_][:0]const u8{ row.insert, row.update }) |sql| {
+        const st = try d.prepare(sql);
+        defer _ = c.sqlite3_finalize(st.handle);
+        _ = c.sqlite3_bind_text(st.handle, 1, id.ptr, @intCast(id.len), null);
+        for (names[0..row.fields.len], 2..) |n, i| _ = c.sqlite3_bind_text(st.handle, @intCast(i), n.ptr, @intCast(n.len), null);
+        created = try st.step();
+        if (created) break;
+    }
+    try d.exec("COMMIT");
+    try request.respond("", .{ .status = if (created) .created else .ok });
 }
 
 /// A list body (specification.md, Encoding): the rows of `sql`, each TEXT column as a

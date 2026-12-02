@@ -186,6 +186,46 @@ pub fn parseStory(body: []const u8, s: *Story) StoryError!void {
     std.debug.assert(r.pos == body.len);
 }
 
+/// A genre, tag or author id (specification.md, Languages, genres, tags and authors): 1 to 64
+/// bytes of `a`-`z`, `0`-`9` and `-`.
+pub fn isListId(id: []const u8) bool {
+    return id.len >= 1 and id.len <= 64 and std.mem.indexOfNone(u8, id, "abcdefghijklmnopqrstuvwxyz0123456789-") == null;
+}
+
+/// The largest `AUTP`, `GNRP` or `TAGP` body the server reads.
+pub const names_max = 4096;
+
+pub const NamesError = error{ BadMagic, BadVersion, WrongLength, BadUtf8, EmptyName };
+
+/// Parses a `PUT /authors/<id>` (`AUTP`, one name), `PUT /genres/<id>` (`GNRP`) or
+/// `PUT /tags/<id>` (`TAGP`, three names) body into `names`, checking in this order
+/// (specification.md): magic and version; then each name in turn, its length, UTF-8 and not
+/// empty; then no byte after the last. On `BadUtf8` or `EmptyName`, `field.*` is the name's index.
+pub fn parseNames(body: []const u8, magic: *const [4]u8, names: [][]const u8, field: *usize) NamesError!void {
+    var r: Reader = .{ .buf = body };
+    r.header(magic) catch |err| return switch (err) {
+        error.BadMagic, error.BadVersion => |e| e,
+        else => error.WrongLength,
+    };
+    for (names, 0..) |*name, i| {
+        field.* = i;
+        const s = r.bytes(r.int(u32) catch return error.WrongLength) catch return error.WrongLength;
+        if (!std.unicode.utf8ValidateSlice(s)) return error.BadUtf8;
+        if (s.len == 0) return error.EmptyName;
+        name.* = s;
+    }
+    r.end() catch return error.WrongLength;
+}
+
+/// Writes an `AUTP`, `GNRP` or `TAGP` body with `names` into `buf` (at least
+/// `5 + Σ (4 + name length)` bytes): what the CLI sends, and the inverse of `parseNames`.
+pub fn writeNames(magic: *const [4]u8, names: []const []const u8, buf: []u8) []u8 {
+    var w: Writer = .{ .buf = buf };
+    w.header(magic);
+    for (names) |n| w.str(n);
+    return w.written();
+}
+
 /// Writes a `STRY` body for `s` into `buf` (at least `22 + 40 × s.n` bytes): what the CLI sends,
 /// and the inverse of `parseStory`.
 pub fn writeStory(s: *const Story, buf: []u8) []u8 {

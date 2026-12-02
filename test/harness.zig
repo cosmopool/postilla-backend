@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const server = @import("server");
+const cli = @import("cli");
 
 const io = std.testing.io;
 
@@ -44,18 +45,7 @@ pub const Harness = struct {
     /// `buf`. `head` is the request line and headers without the final blank line, so a
     /// test can send anything, malformed requests included.
     pub fn send(h: *const Harness, head: []const u8, body: []const u8, buf: []u8) !Response {
-        const address = try Io.net.IpAddress.parse("127.0.0.1", h.port);
-        const stream = try address.connect(io, .{ .mode = .stream });
-        defer stream.close(io);
-        var out_buf: [4096]u8 = undefined;
-        var out = stream.writer(io, &out_buf);
-        try out.interface.print("{s}\r\nhost: test\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n", .{ head, body.len });
-        try out.interface.writeAll(body);
-        try out.interface.flush();
-        var in_buf: [4096]u8 = undefined;
-        var in = stream.reader(io, &in_buf);
-        const n = try in.interface.readSliceShort(buf);
-        return Response.parse(buf[0..n]);
+        return sendTo(h.port, head, body, buf);
     }
 
     /// Runs `text` on the harness's database with its own connection, the way an
@@ -68,6 +58,22 @@ pub const Harness = struct {
 };
 
 pub const token = "test-token";
+
+/// `Harness.send` to any port on 127.0.0.1.
+pub fn sendTo(port: u16, head: []const u8, body: []const u8, buf: []u8) !Response {
+    const address = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var out_buf: [4096]u8 = undefined;
+    var out = stream.writer(io, &out_buf);
+    try out.interface.print("{s}\r\nhost: test\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n", .{ head, body.len });
+    try out.interface.writeAll(body);
+    try out.interface.flush();
+    var in_buf: [4096]u8 = undefined;
+    var in = stream.reader(io, &in_buf);
+    const n = try in.interface.readSliceShort(buf);
+    return Response.parse(buf[0..n]);
+}
 
 pub const Response = struct {
     status: u16,
@@ -178,5 +184,432 @@ pub const Chaos = enum {
             at -= w[1];
         }
         unreachable;
+    }
+};
+
+/// A connection's next request read whole: its method, target, `authorization` and body,
+/// copied into `buf` so they outlive the reader's buffer.
+const Received = struct { method: std.http.Method, target: []const u8, authorization: []const u8, body: []const u8, keep_alive: bool };
+
+fn receive(request: *std.http.Server.Request, a: std.mem.Allocator) !Received {
+    var got: Received = .{ .method = request.head.method, .target = try a.dupe(u8, request.head.target), .authorization = "", .body = "", .keep_alive = request.head.keep_alive };
+    var headers = request.iterateHeaders();
+    while (headers.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "authorization")) got.authorization = try a.dupe(u8, h.value);
+    }
+    const body = try a.alloc(u8, request.head.content_length orelse 0);
+    if (body.len > 0) try (try request.readerExpectContinue(&.{})).readSliceAll(body);
+    got.body = body;
+    return got;
+}
+
+/// Answers `request` as the fault says: a 503 with `Retry-After: 0` for `unavailable` and
+/// `stored_unavailable`, a body cut short of its `content-length` for `short_body`, else
+/// `status` and `body` with `content_type`.
+fn answer(request: *std.http.Server.Request, out: *Io.Writer, fault: Chaos, status: std.http.Status, body: []const u8, content_type: []const u8) !void {
+    if (fault == .unavailable or fault == .stored_unavailable) {
+        return request.respond("", .{ .status = .service_unavailable, .keep_alive = false, .extra_headers = &.{.{ .name = "retry-after", .value = "0" }} });
+    }
+    if (fault == .short_body and status == .ok and body.len > 1) {
+        try out.print("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n", .{body.len});
+        try out.writeAll(body[0 .. body.len / 2]);
+        return out.flush();
+    }
+    const typed = [_]std.http.Header{.{ .name = "content-type", .value = content_type }};
+    try request.respond(body, .{ .status = status, .keep_alive = false, .extra_headers = typed[0..@intFromBool(content_type.len > 0)] });
+}
+
+/// A proxy in front of a test server, as the CLI's `POSTILLA_SERVER_URL`. It forwards each
+/// request and its answer; with a `chaos` seed each request draws a fault (`Chaos`) the way
+/// the outside-service fakes do (a `drop` or `cut` never reaches the server; a
+/// `stored_unavailable` does, then answers 503). `down` answers every request 503 with
+/// `Retry-After: 0`: a server the CLI gives up on after its four tries.
+pub const Proxy = struct {
+    listener: Io.net.Server,
+    task: Io.Future(Io.Cancelable!void),
+    target: u16,
+    url_buf: [32]u8,
+    url: []const u8,
+    mutex: Io.Mutex = .init,
+    chaos: ?u64 = null,
+    down: bool = false,
+    /// Requests seen, and the faults drawn.
+    count: u64 = 0,
+    faults: usize = 0,
+
+    /// In place, since the running proxy keeps a pointer to `p`.
+    pub fn start(p: *Proxy, target: u16) !void {
+        p.* = .{ .listener = undefined, .task = undefined, .target = target, .url_buf = undefined, .url = "" };
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        p.listener = try address.listen(io, .{ .reuse_address = true });
+        errdefer p.listener.deinit(io);
+        p.url = try std.fmt.bufPrint(&p.url_buf, "http://127.0.0.1:{d}", .{p.listener.socket.address.getPort()});
+        p.task = try io.concurrent(serveProxy, .{p});
+    }
+
+    pub fn stop(p: *Proxy) void {
+        p.task.cancel(io) catch {};
+        p.listener.deinit(io);
+    }
+
+    /// Sets the faults from here on.
+    pub fn set(p: *Proxy, chaos: ?u64, down: bool) void {
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        p.chaos = chaos;
+        p.down = down;
+    }
+
+    /// The next request's fault, and whether the proxy is down.
+    fn next(p: *Proxy) struct { Chaos, bool } {
+        p.mutex.lockUncancelable(io);
+        defer p.mutex.unlock(io);
+        p.count += 1;
+        const fault: Chaos = .pick(p.chaos, p.count);
+        p.faults += @intFromBool(fault != .none);
+        return .{ fault, p.down };
+    }
+
+    fn serveProxy(p: *Proxy) Io.Cancelable!void {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        while (true) {
+            const stream = p.listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            group.concurrent(io, connection, .{ p, stream }) catch stream.close(io);
+        }
+    }
+
+    fn connection(p: *Proxy, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(io);
+        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer arena.deinit();
+        var in_buf: [16384]u8 = undefined;
+        var out_buf: [4096]u8 = undefined;
+        var in = stream.reader(io, &in_buf);
+        var out = stream.writer(io, &out_buf);
+        var http: std.http.Server = .init(&in.interface, &out.interface);
+        var request = http.receiveHead() catch return;
+        const fault, const down = p.next();
+        if (fault == .drop or fault == .cut) return;
+        const got = receive(&request, arena.allocator()) catch return;
+        if (fault == .slow) io.sleep(.fromMilliseconds(20), .awake) catch return;
+        if (down or fault == .unavailable) return answer(&request, &out.interface, .unavailable, .ok, "", "") catch {};
+        const head = (if (got.authorization.len > 0)
+            std.fmt.allocPrint(arena.allocator(), "{t} {s} HTTP/1.1\r\nauthorization: {s}", .{ got.method, got.target, got.authorization })
+        else
+            std.fmt.allocPrint(arena.allocator(), "{t} {s} HTTP/1.1", .{ got.method, got.target })) catch return;
+        const buf = arena.allocator().alloc(u8, 1 << 20) catch return;
+        const r = sendTo(p.target, head, got.body, buf) catch return;
+        answer(&request, &out.interface, fault, @fromBackingInt(@intCast(r.status)), r.body, r.header("content-type")) catch {};
+    }
+};
+
+/// A fake of R2, path-style (`/<bucket>/<key>`): a PUT stores the object, a GET returns it
+/// or 404. It checks no signature (`cli_publish.zig` does). With a `chaos` seed each request
+/// draws a fault (`Chaos`), as `Proxy` does.
+pub const Fake = struct {
+    listener: Io.net.Server,
+    task: Io.Future(Io.Cancelable!void),
+    url_buf: [32]u8,
+    url: []const u8,
+    arena: std.heap.ArenaAllocator,
+    mutex: Io.Mutex = .init,
+    chaos: ?u64 = null,
+    count: u64 = 0,
+    faults: usize = 0,
+    objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    /// Every request read whole: its method and target.
+    seen: std.ArrayList(struct { method: std.http.Method, target: []const u8 }) = .empty,
+
+    /// In place, since the running fake keeps a pointer to `f`.
+    pub fn start(f: *Fake) !void {
+        f.* = .{ .listener = undefined, .task = undefined, .url_buf = undefined, .url = "", .arena = .init(std.testing.allocator) };
+        errdefer f.arena.deinit();
+        const address = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        f.listener = try address.listen(io, .{ .reuse_address = true });
+        errdefer f.listener.deinit(io);
+        f.url = try std.fmt.bufPrint(&f.url_buf, "http://127.0.0.1:{d}", .{f.listener.socket.address.getPort()});
+        f.task = try io.concurrent(serveFake, .{f});
+    }
+
+    pub fn stop(f: *Fake) void {
+        f.task.cancel(io) catch {};
+        f.listener.deinit(io);
+        f.arena.deinit();
+    }
+
+    pub fn setChaos(f: *Fake, chaos: ?u64) void {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        f.chaos = chaos;
+    }
+
+    /// Stores `body` at `target` (`/<bucket>/<key>`), as if it had been uploaded.
+    pub fn object(f: *Fake, target: []const u8, body: []const u8) !void {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        const a = f.arena.allocator();
+        try f.objects.put(a, try a.dupe(u8, target), try a.dupe(u8, body));
+    }
+
+    /// How many objects' targets start with `head`.
+    pub fn stored(f: *Fake, head: []const u8) usize {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        var n: usize = 0;
+        for (f.objects.keys()) |k| n += @intFromBool(std.mem.startsWith(u8, k, head));
+        return n;
+    }
+
+    /// The `method` requests read whole so far whose target contains `part`.
+    pub fn requests(f: *Fake, method: std.http.Method, part: []const u8) usize {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        var n: usize = 0;
+        for (f.seen.items) |s| n += @intFromBool(s.method == method and std.mem.find(u8, s.target, part) != null);
+        return n;
+    }
+
+    fn serveFake(f: *Fake) Io.Cancelable!void {
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        while (true) {
+            const stream = f.listener.accept(io) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            group.concurrent(io, connection, .{ f, stream }) catch stream.close(io);
+        }
+    }
+
+    fn connection(f: *Fake, stream: Io.net.Stream) Io.Cancelable!void {
+        defer stream.close(io);
+        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer arena.deinit();
+        var in_buf: [16384]u8 = undefined;
+        var out_buf: [4096]u8 = undefined;
+        var in = stream.reader(io, &in_buf);
+        var out = stream.writer(io, &out_buf);
+        var http: std.http.Server = .init(&in.interface, &out.interface);
+        var request = http.receiveHead() catch return;
+        const fault = f.next();
+        if (fault == .drop) return;
+        if (fault == .cut and request.head.method == .PUT) {
+            const body = request.readerExpectContinue(&.{}) catch return;
+            body.discardAll((request.head.content_length orelse 0) / 2) catch {};
+            return;
+        }
+        const got = receive(&request, arena.allocator()) catch return;
+        if (fault == .slow) io.sleep(.fromMilliseconds(20), .awake) catch return;
+        const status: std.http.Status, const body = f.handle(got, fault) catch return;
+        answer(&request, &out.interface, fault, status, body, "") catch {};
+    }
+
+    fn next(f: *Fake) Chaos {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        f.count += 1;
+        const fault: Chaos = .pick(f.chaos, f.count);
+        f.faults += @intFromBool(fault != .none);
+        return fault;
+    }
+
+    /// Records the request and acts on it, unless the fault is `unavailable`.
+    fn handle(f: *Fake, got: Received, fault: Chaos) !struct { std.http.Status, []const u8 } {
+        f.mutex.lockUncancelable(io);
+        defer f.mutex.unlock(io);
+        const a = f.arena.allocator();
+        try f.seen.append(a, .{ .method = got.method, .target = try a.dupe(u8, got.target) });
+        if (fault == .unavailable) return .{ .service_unavailable, "" };
+        switch (got.method) {
+            .PUT => {
+                try f.objects.put(a, try a.dupe(u8, got.target), try a.dupe(u8, got.body));
+                return .{ .ok, "" };
+            },
+            .GET => return if (f.objects.get(got.target)) |b| .{ .ok, b } else .{ .not_found, "" },
+            else => return .{ .method_not_allowed, "" },
+        }
+    }
+};
+
+/// CONTRACT.md's `dict.db` schema with a few words, as the content build ships it.
+const dict_sql =
+    \\CREATE TABLE meta  (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    \\CREATE TABLE entry (id INTEGER PRIMARY KEY, word TEXT NOT NULL, word_norm TEXT NOT NULL,
+    \\                    pos TEXT NOT NULL, band INTEGER NOT NULL, data TEXT NOT NULL);
+    \\CREATE TABLE form  (form TEXT NOT NULL, form_norm TEXT NOT NULL, entry_id INTEGER NOT NULL);
+    \\CREATE INDEX form_form ON form(form);
+    \\CREATE INDEX form_form_norm ON form(form_norm);
+    \\INSERT INTO entry (id, word, word_norm, pos, band, data) VALUES
+    \\  (1, 'casa', 'casa', 'sostantivo', 1, '{}'), (2, 'gatto', 'gatto', 'sostantivo', 2, '{}');
+    \\INSERT INTO form (form, form_norm, entry_id) VALUES ('casa', 'casa', 1), ('gatto', 'gatto', 2);
+    \\PRAGMA journal_mode = DELETE;
+;
+
+/// `Desk.story`'s Italian as narrated (sentences joined by a space, paragraphs by a newline),
+/// its audio and its JSON.
+pub const story_text = "Il gatto entra in casa. Apre la porta.\nFuori tira aria di festa.";
+pub const story_opus = "OggS\x00\x02 the narration for the app \xff\x00";
+pub const story_flac = "fLaC\x00\x00\x00\x22 the narration master \xff\x00";
+pub const story_pt =
+    \\"pt-BR": {"title": "O gato e a porta", "subtitle": "Uma história de casa", "paragraphs": [["O gato entra em casa.", "Abre a porta."], ["Lá fora há ar de festa."]]}
+;
+pub const story_audio =
+    \\"audio": {"audio_ms": 5000, "text_sha256": "TEXT_SHA256", "times": [[[0, 1500], [1600, 2900]], [[3000, 4800]]]}
+;
+const story_template =
+    \\{
+    \\  "id": "STORY_ID",
+    \\  "level": 2,
+    \\  "genre": "classici",
+    \\  "tags": ["casa"],
+    \\  "work": "",
+    \\  "part": 0,
+    \\  "author": "collodi",
+    \\  "adapted": 1,
+    \\  "license": "public-domain",
+    \\  "moderation": {"none": 0.98, "homophobic": 0.0, "racist": 0.01, "sexist": 0.0, "religious": 0.0, "other_hate": 0.01, "forced": false},
+    \\  "translations": {
+    \\    "it": {"title": "Il gatto e la porta", "subtitle": "Una storia di casa", "paragraphs": [["Il gatto entra in casa.", "Apre la porta."], ["Fuori tira aria di festa."]],
+++ " " ++ story_audio ++ "},\n    " ++ story_pt ++ "\n  }\n}\n";
+
+/// What a CLI run gave: its exit code and everything it printed, stdout and stderr together.
+pub const Run = struct { code: u8, out: []const u8 };
+
+/// Where the CLI's commands run against both servers: production and staging (each a
+/// `Harness` behind a `Proxy`), one `Fake` holding both story buckets (`postilla` and
+/// `postilla-staging`, each with a fixture `dict.db` build), and a temp directory as the
+/// current directory, with `cli.env` pointing at production and `cli.staging.env` at
+/// staging, each with its own dict cache. The stories go in `stories/`.
+pub const Desk = struct {
+    /// 0 production, 1 staging.
+    servers: [2]Harness,
+    proxies: [2]Proxy,
+    fake: Fake,
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    /// The temp directory's absolute path.
+    root: [:0]const u8,
+
+    pub const buckets = [2][]const u8{ "postilla", "postilla-staging" };
+
+    /// In place, since the running servers, proxies and fake keep pointers into `d`.
+    pub fn start(d: *Desk) !void {
+        try d.servers[0].start();
+        errdefer d.servers[0].stop();
+        try d.servers[1].start();
+        errdefer d.servers[1].stop();
+        try d.proxies[0].start(d.servers[0].port);
+        errdefer d.proxies[0].stop();
+        try d.proxies[1].start(d.servers[1].port);
+        errdefer d.proxies[1].stop();
+        try d.fake.start();
+        errdefer d.fake.stop();
+        d.tmp = std.testing.tmpDir(.{});
+        errdefer d.tmp.cleanup();
+        d.arena = .init(std.testing.allocator);
+        errdefer d.arena.deinit();
+        const a = d.arena.allocator();
+        d.root = try d.tmp.dir.realPathFileAlloc(io, ".", a);
+
+        const fixture = try std.fmt.allocPrintSentinel(a, "{s}/fixture.db", .{d.root}, 0);
+        {
+            var db = try server.db.open(fixture);
+            defer db.close();
+            try db.exec(dict_sql);
+        }
+        const gz = try gzip(a, try d.tmp.dir.readFileAlloc(io, "fixture.db", a, .limited(1 << 20)));
+        const hex = sha256Hex(gz);
+        for (buckets, [2][]const u8{ "cli.env", "cli.staging.env" }, [2][]const u8{ "dict", "dict-staging" }, &d.proxies) |bucket, name, cache, *p| {
+            try d.fake.object(try std.fmt.allocPrint(a, "/{s}/dict/{s}.db.gz", .{ bucket, &hex }), gz);
+            try d.fake.object(try std.fmt.allocPrint(a, "/{s}/dict/latest", .{bucket}), try std.fmt.allocPrint(a, "{s} {d}\n", .{ &hex, gz.len }));
+            try d.tmp.dir.writeFile(io, .{ .sub_path = name, .data = try std.fmt.allocPrint(a,
+                \\POSTILLA_SERVER_URL={s}
+                \\POSTILLA_AUTHOR_TOKEN={s}
+                \\POSTILLA_OPENCODE_KEY=test-opencode-key
+                \\POSTILLA_OPENCODE_URL={s}
+                \\POSTILLA_SPEECHIFY_KEY=test-speechify-key
+                \\POSTILLA_SPEECHIFY_URL={s}
+                \\POSTILLA_R2_ACCOUNT_ID=test-account
+                \\POSTILLA_R2_ENDPOINT={s}
+                \\POSTILLA_R2_ACCESS_KEY_ID=test-key-id
+                \\POSTILLA_R2_SECRET_ACCESS_KEY=test-secret
+                \\POSTILLA_R2_BUCKET={s}
+                \\POSTILLA_DICT_DIR={s}/{s}
+                \\
+            , .{ p.url, token, d.fake.url, d.fake.url, d.fake.url, bucket, d.root, cache }) });
+        }
+        try d.tmp.dir.createDirPath(io, "stories");
+    }
+
+    pub fn stop(d: *Desk) void {
+        d.arena.deinit();
+        d.tmp.cleanup();
+        d.fake.stop();
+        d.proxies[1].stop();
+        d.proxies[0].stop();
+        d.servers[1].stop();
+        d.servers[0].stop();
+    }
+
+    /// Writes `data` at `path` under the temp directory, making its directory.
+    pub fn write(d: *Desk, path: []const u8, data: []const u8) !void {
+        if (std.fs.path.dirname(path)) |dir| try d.tmp.dir.createDirPath(io, dir);
+        try d.tmp.dir.writeFile(io, .{ .sub_path = path, .data = data });
+    }
+
+    /// `path` under the temp directory as it is on disk.
+    pub fn read(d: *Desk, path: []const u8) ![]const u8 {
+        return d.tmp.dir.readFileAlloc(io, path, d.arena.allocator(), .unlimited);
+    }
+
+    /// Runs `postilla <args>` in the temp directory with an empty environment, so the
+    /// configuration comes from the files, stdout and stderr captured together.
+    pub fn run(d: *Desk, args: []const [:0]const u8) !Run {
+        const a = d.arena.allocator();
+        var env: std.process.Environ.Map = .init(a);
+        const argv = try std.mem.concat(a, [:0]const u8, &.{ &.{"postilla"}, args });
+        const file = try d.tmp.dir.createFile(io, "output.txt", .{ .read = true });
+        defer file.close(io);
+        const saved = [2]c_int{ std.c.dup(1), std.c.dup(2) };
+        _ = std.c.dup2(file.handle, 1);
+        _ = std.c.dup2(file.handle, 2);
+        const code: u8 = cli.run(io, a, &env, d.tmp.dir, argv);
+        _ = std.c.dup2(saved[0], 1);
+        _ = std.c.dup2(saved[1], 2);
+        for (saved) |fd| _ = std.c.close(fd);
+        return .{ .code = code, .out = try d.tmp.dir.readFileAlloc(io, "output.txt", a, .limited(1 << 20)) };
+    }
+
+    /// Writes a story folder at `stories/<name>` that passes every check of `publish`: id
+    /// `id`, genre `classici`, tag `casa`, author `collodi`, narrated in Italian (its `it.opus`
+    /// and `it.flac` are fixed bytes) and translated into pt-BR. Each edit's first string, which
+    /// must occur exactly once, is replaced by its second. Returns the folder's path.
+    pub fn story(d: *Desk, name: []const u8, id: []const u8, edits: []const [2][]const u8) ![:0]const u8 {
+        const a = d.arena.allocator();
+        var json: []const u8 = try std.mem.replaceOwned(u8, a, story_template, "TEXT_SHA256", &sha256Hex(story_text));
+        json = try std.mem.replaceOwned(u8, a, json, "STORY_ID", id);
+        for (edits) |e| {
+            try std.testing.expectEqual(1, std.mem.count(u8, json, e[0]));
+            json = try std.mem.replaceOwned(u8, a, json, e[0], e[1]);
+        }
+        const folder = try std.fmt.allocPrintSentinel(a, "stories/{s}", .{name}, 0);
+        try d.write(try std.fmt.allocPrint(a, "{s}/story.json", .{folder}), json);
+        try d.write(try std.fmt.allocPrint(a, "{s}/it.opus", .{folder}), story_opus);
+        try d.write(try std.fmt.allocPrint(a, "{s}/it.flac", .{folder}), story_flac);
+        return folder;
+    }
+
+    /// Server `i`'s list body at `path` (`/authors`, `/stories?lang=it,pt-BR`…), after
+    /// checking it is a 200, straight from the server.
+    pub fn get(d: *Desk, i: usize, path: []const u8) ![]const u8 {
+        const a = d.arena.allocator();
+        const buf = try a.alloc(u8, 1 << 16);
+        const r = try d.servers[i].send(try std.fmt.allocPrint(a, "GET {s} HTTP/1.1", .{path}), "", buf);
+        try std.testing.expectEqual(200, r.status);
+        return r.body;
     }
 };

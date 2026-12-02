@@ -33,6 +33,9 @@ info:
     | `AUTH` | `GET /authors` response | `auth.ksy` |
     | `LANG` | `GET /languages` response | `lang.ksy` |
     | `STRY` | `POST /stories` request | `stry.ksy` |
+    | `AUTP` | `PUT /authors/{id}` request | `autp.ksy` |
+    | `GNRP` | `PUT /genres/{id}` request | `gnrp.ksy` |
+    | `TAGP` | `PUT /tags/{id}` request | `tagp.ksy` |
 
     ## Errors
 
@@ -54,6 +57,8 @@ tags:
     description: What the learner app reads; public
   - name: stories
     description: Publishing and removing stories; called by the `postilla` CLI
+  - name: lists
+    description: Creating genres, tags and authors or correcting their names; called by the `postilla` CLI from the catalogue
 
 paths:
   /stories:
@@ -251,6 +256,51 @@ paths:
         "500":
           $ref: "#/components/responses/DatabaseError"
 
+  /genres/{id}:
+    put:
+      tags: [lists]
+      operationId: putGenre
+      summary: Create a genre or update its names
+      description: |
+        An upsert in one transaction: a new id is created (201), an existing one gets the
+        body's names (200; the same names change nothing). Ids are permanent: no
+        endpoint deletes a row or changes an id. The id is checked before the body is read.
+      security:
+        - authorToken: []
+      parameters:
+        - $ref: "#/components/parameters/ListId"
+      requestBody:
+        required: true
+        description: |
+          `GNRP` body ([gnrp.ksy](formats/gnrp.ksy)), at most 4096 bytes:
+
+          | Field | Type | Value |
+          |---|---|---|
+          | `magic` | 4 bytes | `GNRP` |
+          | `version` | `u8` | `1` |
+          | `it` | `str` | Italian name |
+          | `pt_br` | `str` | Brazilian Portuguese name |
+          | `en` | `str` | English name |
+
+          The parse rejects with 400, checking in this order: the magic and version; each
+          name in turn, its bytes all there, UTF-8 and not empty; no byte after the last.
+        content:
+          application/octet-stream:
+            schema:
+              $ref: "#/components/schemas/Binary"
+      responses:
+        "200":
+          $ref: "#/components/responses/Done"
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "The id breaks its rule (`id: not 1 to 64 of a-z, 0-9 and -`); no `Content-Length` (`body: length required`) or one above 4096 (`body: too large`), both answered before the body is read; or the body fails the parse (`body: bad magic`, `body: bad version`, `body: wrong length`, `it: not UTF-8`, `pt_br: empty`…)"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/DatabaseError"
+
   /tags:
     get:
       tags: [feed]
@@ -283,6 +333,51 @@ paths:
         "500":
           $ref: "#/components/responses/DatabaseError"
 
+  /tags/{id}:
+    put:
+      tags: [lists]
+      operationId: putTag
+      summary: Create a tag or update its names
+      description: |
+        An upsert in one transaction: a new id is created (201), an existing one gets the
+        body's names (200; the same names change nothing). Ids are permanent: no
+        endpoint deletes a row or changes an id. The id is checked before the body is read.
+      security:
+        - authorToken: []
+      parameters:
+        - $ref: "#/components/parameters/ListId"
+      requestBody:
+        required: true
+        description: |
+          `TAGP` body ([tagp.ksy](formats/tagp.ksy)), at most 4096 bytes:
+
+          | Field | Type | Value |
+          |---|---|---|
+          | `magic` | 4 bytes | `TAGP` |
+          | `version` | `u8` | `1` |
+          | `it` | `str` | Italian name |
+          | `pt_br` | `str` | Brazilian Portuguese name |
+          | `en` | `str` | English name |
+
+          The parse rejects with 400, checking in this order: the magic and version; each
+          name in turn, its bytes all there, UTF-8 and not empty; no byte after the last.
+        content:
+          application/octet-stream:
+            schema:
+              $ref: "#/components/schemas/Binary"
+      responses:
+        "200":
+          $ref: "#/components/responses/Done"
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "The id breaks its rule (`id: not 1 to 64 of a-z, 0-9 and -`); no `Content-Length` (`body: length required`) or one above 4096 (`body: too large`), both answered before the body is read; or the body fails the parse (`body: bad magic`, `body: bad version`, `body: wrong length`, `it: not UTF-8`, `en: empty`…)"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/DatabaseError"
+
   /authors:
     get:
       tags: [feed]
@@ -310,6 +405,49 @@ paths:
             application/octet-stream:
               schema:
                 $ref: "#/components/schemas/Binary"
+        "500":
+          $ref: "#/components/responses/DatabaseError"
+
+  /authors/{id}:
+    put:
+      tags: [lists]
+      operationId: putAuthor
+      summary: Create an author or update its name
+      description: |
+        An upsert in one transaction: a new id is created (201), an existing one gets the
+        body's name (200; the same name changes nothing). Ids are permanent: no
+        endpoint deletes a row or changes an id. The id is checked before the body is read.
+      security:
+        - authorToken: []
+      parameters:
+        - $ref: "#/components/parameters/ListId"
+      requestBody:
+        required: true
+        description: |
+          `AUTP` body ([autp.ksy](formats/autp.ksy)), at most 4096 bytes:
+
+          | Field | Type | Value |
+          |---|---|---|
+          | `magic` | 4 bytes | `AUTP` |
+          | `version` | `u8` | `1` |
+          | `name` | `str` | Author name |
+
+          The parse rejects with 400, checking in this order: the magic and version; each
+          name in turn, its bytes all there, UTF-8 and not empty; no byte after the last.
+        content:
+          application/octet-stream:
+            schema:
+              $ref: "#/components/schemas/Binary"
+      responses:
+        "200":
+          $ref: "#/components/responses/Done"
+        "201":
+          $ref: "#/components/responses/Created"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+          description: "The id breaks its rule (`id: not 1 to 64 of a-z, 0-9 and -`); no `Content-Length` (`body: length required`) or one above 4096 (`body: too large`), both answered before the body is read; or the body fails the parse (`body: bad magic`, `body: bad version`, `body: wrong length`, `name: not UTF-8`, `name: empty`)"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/DatabaseError"
 
@@ -355,7 +493,8 @@ components:
         wrong token gets a 401 with an empty body, before the body is read. The scheme is
         matched case-insensitively, followed by one space. The route is matched first, so
         an unknown path or method is a 404 with no token check. A write's connection closes
-        after its answer. `POST /stories` and `DELETE /stories/{id}` need it; `GET /stories`, `GET /genres`,
+        after its answer. `POST /stories`, `DELETE /stories/{id}`, `PUT /authors/{id}`,
+        `PUT /genres/{id}` and `PUT /tags/{id}` need it; `GET /stories`, `GET /genres`,
         `GET /tags`, `GET /authors` and `GET /languages` are public.
   parameters:
     StoryId:
@@ -367,6 +506,15 @@ components:
         type: string
         format: uuid
         examples: [d0159518-99cc-46f0-bef2-b5b6f6f9a76d]
+    ListId:
+      name: id
+      in: path
+      required: true
+      description: A genre, tag or author id, 1 to 64 bytes of `a`-`z`, `0`-`9` and `-`, taken as is (no percent-decoding)
+      schema:
+        type: string
+        pattern: "^[a-z0-9-]{1,64}$"
+        examples: [verga]
   schemas:
     Binary:
       type: string
@@ -382,6 +530,8 @@ components:
   responses:
     Done:
       description: Done. No body.
+    Created:
+      description: Created. No body.
     BadRequest:
       description: The request breaks a rule; the body names it
       content:

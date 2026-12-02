@@ -6,7 +6,7 @@ The backend never serves story files. They live in Cloudflare R2; the backend on
 
 v1.0 is two executables built from this repo:
 
-- **`postilla-server`**, on the VPS: the feed and the lists, `POST /stories` to publish a story and `DELETE /stories/<id>` to remove one ([Endpoints](#endpoints)).
+- **`postilla-server`**, on the VPS: the feed and the lists, `PUT` for a genre, tag or author, `POST /stories` to publish a story and `DELETE /stories/<id>` to remove one ([Endpoints](#endpoints)).
 - **`postilla`**, a CLI on your machine: it moderates, translates and narrates a story from a story folder, builds its files, uploads them to R2 and publishes them with `POST /stories` ([The CLI](#the-cli)).
 
 Server-side drafts, edits of published stories and an authoring app are v1.2 ([roadmap.md](roadmap.md#v12-drafts)).
@@ -34,8 +34,11 @@ Every body starts with a 4-byte ASCII magic and a `u8` version, which is `1` for
 | `AUTH` | `GET /authors` response |
 | `LANG` | `GET /languages` response |
 | `STRY` | `POST /stories` request |
+| `AUTP` | `PUT /authors/<id>` request |
+| `GNRP` | `PUT /genres/<id>` request |
+| `TAGP` | `PUT /tags/<id>` request |
 
-The same layouts are in machine-readable form: [openapi.yaml](openapi.yaml) for the endpoints, and one Kaitai Struct file per body in [formats/](formats/) (`feed.ksy`, `gnrs.ksy`, `tags.ksy`, `auth.ksy`, `lang.ksy`, `stry.ksy`; shared types in `postilla_str.ksy` and `postilla_enums.ksy`).
+The same layouts are in machine-readable form: [openapi.yaml](openapi.yaml) for the endpoints, and one Kaitai Struct file per body in [formats/](formats/) (`feed.ksy`, `gnrs.ksy`, `tags.ksy`, `auth.ksy`, `lang.ksy`, `stry.ksy`, `autp.ksy`, `gnrp.ksy`, `tagp.ksy`; shared types in `postilla_str.ksy` and `postilla_enums.ksy`).
 
 The app isn't published yet, so these formats changed in place and kept version 1. After launch, a format changes only with a version bump, and the backend bumps a version only together with an app release that reads it ([app-handoff.md](app-handoff.md#9-format-versions-and-errors)).
 
@@ -69,15 +72,15 @@ Word data (`band_words`) exists only for Italian. A translation in any other lan
 
 ## Languages, genres, tags and authors
 
-Four closed lists in `postilla.db`, edited by hand with SQL; there is no endpoint that changes them. Startup creates them with their initial rows ([Database](#database)).
+Four closed lists in `postilla.db`. Startup creates them with their initial rows ([Database](#database)). `language` is edited by hand with SQL; `genre`, `tag` and `author` also take `PUT` ([`PUT /authors/<id>`, `PUT /genres/<id>`, `PUT /tags/<id>`](#put-authorsid-put-genresid-put-tagsid)), which the CLI sends from the catalogue, `stories/lists.json` ([Catalogue](#catalogue)), so a new one needs no SSH. No endpoint deletes a row.
 
 - **`language`**: `id` (a BCP 47 tag of at most 8 ASCII bytes: `it`, `pt-BR`, later variants like `pt-PT` or dialects like `scn`), `name` (the language's own name, as language pickers show it, naming the variant where there is one: `Italiano`, `Português brasileiro`), `target` (1 when the language can be learned: it has a dictionary and a narration voice; today only `it`) and `translate` (1 when stories are translated into it; today only `pt-BR`). `en` is a row too (`target` 0, `translate` 0), there for genre and tag names. Language ids are permanent: a row is never deleted and its `id` never changes, because every installed app sends its ids on each sync and an unknown one gets a 400. Triggers refuse both. `name` and `target` can change; `target` 0 only stops the app offering the language as something to learn, and learners already using it keep syncing.
-- **`genre`** and **`tag`**: an `id` and a mandatory name in every language of `language`, one column per language, named by its id lowercased with `-` turned into `_` (`it`, `pt_br`, `en`). Adding a language adds a column to both tables, which is a schema migration and a `GNRS`/`TAGS` version bump. Removing a genre or tag that published stories still carry is allowed: their `.tilla` keeps the id.
-- **`author`**: `id` and `name`. One name, because author names aren't translated. Authors are permanent: a row is never deleted and its id never changes (triggers refuse both), and only `name` can be corrected. Some licences (`CC-BY-SA-4.0`) require the author to be credited, so an author's name must always be available to the app.
+- **`genre`** and **`tag`**: an `id` (1 to 64 bytes of `a`-`z`, `0`-`9` and `-`, the rule `PUT` checks: `classici`, `emilia-romagna`) and a mandatory name in every language of `language`, one column per language, named by its id lowercased with `-` turned into `_` (`it`, `pt_br`, `en`). Adding a language adds a column to both tables, which is a schema migration and a `GNRS`/`TAGS` version bump. Removing a genre or tag that published stories still carry is allowed: their `.tilla` keeps the id.
+- **`author`**: `id` (the same rule as a genre's) and `name`. One name, because author names aren't translated. Authors are permanent: a row is never deleted and its id never changes (triggers refuse both), and only `name` can be corrected. Some licences (`CC-BY-SA-4.0`) require the author to be credited, so an author's name must always be available to the app.
 
 Wherever a list of a story's languages is "in `language` order", that means the story's original first, then the other languages ascending by `id` (`it`, then `en`, `pt-BR`…).
 
-`postilla publish` checks a story's `genre`, `tags` and `author` against `GET /genres`, `GET /tags` and `GET /authors`, and its languages against `GET /languages`, and stops on an unknown id. The server checks only the languages, the one list `POST /stories` carries. How the app caches the lists and handles an id it doesn't know: [app-handoff.md](app-handoff.md#7-genres-tags-and-authors).
+`postilla publish` checks a story's `genre`, `tags` and `author` against `GET /genres`, `GET /tags` and `GET /authors`, and its languages against `GET /languages`. An id the server lacks, or names otherwise, is taken from the catalogue and sent with `PUT` before any upload; an id in neither stops it. The server checks only the languages, the one list `POST /stories` carries. How the app caches the lists and handles an id it doesn't know: [app-handoff.md](app-handoff.md#7-genres-tags-and-authors).
 
 Adding a language to `language` doesn't backfill: stories published before it keep the languages they had, so a story can lack the learner's native language (the app shows it target-only). The gap is filled the next time the story is published: `postilla translate` fills in every missing language with `translate` 1, and `postilla publish` requires them.
 
@@ -159,7 +162,7 @@ dict/<sha256>.db.gz                         a dictionary build
 
 ### Auth
 
-`POST /stories` and `DELETE /stories/<id>` take `Authorization: Bearer <token>`, where the token is env `POSTILLA_AUTHOR_TOKEN`, compared in constant time (both sides hashed with SHA-256, the digests compared with `std.crypto.timing_safe.eql`). The scheme is matched case-insensitively and followed by one space. A missing or wrong token, or another scheme, gets a 401 with an empty body, before the body is read. The route (path and method) is matched first, so an unknown path or method is a 404 with no token check; then the token; then the body. A write's connection closes after its answer, so a body that went unread is never taken for the next request. `GET /stories`, `GET /genres`, `GET /tags`, `GET /authors` and `GET /languages` are public.
+`POST /stories`, `DELETE /stories/<id>`, `PUT /authors/<id>`, `PUT /genres/<id>` and `PUT /tags/<id>` take `Authorization: Bearer <token>`, where the token is env `POSTILLA_AUTHOR_TOKEN`, compared in constant time (both sides hashed with SHA-256, the digests compared with `std.crypto.timing_safe.eql`). The scheme is matched case-insensitively and followed by one space. A missing or wrong token, or another scheme, gets a 401 with an empty body, before the body is read. The route (path and method) is matched first, so an unknown path or method is a 404 with no token check; then the token; then the body. A write's connection closes after its answer, so a body that went unread is never taken for the next request. `GET /stories`, `GET /genres`, `GET /tags`, `GET /authors` and `GET /languages` are public.
 
 The authoring client is the `postilla` CLI, so the backend sends no CORS headers.
 
@@ -240,13 +243,38 @@ No body; any body sent is ignored. `<id>` is the story UUID in its written form,
 | `<id>` not a UUID | 400 `id: not a UUID` |
 | Missing or wrong token | 401 |
 
+### `PUT /authors/<id>`, `PUT /genres/<id>`, `PUT /tags/<id>`
+
+Creates the genre, tag or author `<id>`, or updates its names: an upsert, in one `BEGIN IMMEDIATE` transaction. Ids are permanent: no endpoint deletes a row or changes an id (the `author` triggers refuse both), so a `PUT` can only add a row or correct names. `postilla publish` and `postilla lists push` send them from the catalogue ([Catalogue](#catalogue)).
+
+`<id>` is 1 to 64 bytes of `a`-`z`, `0`-`9` and `-`, taken from the path as is (no percent-decoding); anything else gets a 400 `id: not 1 to 64 of a-z, 0-9 and -`. A slash after it is an unknown path (404). The body needs a `Content-Length`: a missing one gets a 400 `body: length required`, and one above 4096 bytes a 400 `body: too large`, both without reading the body. The body has the names in the layout of one record of the matching `GET` body, without the id:
+
+| Field | Type | Value |
+|---|---|---|
+| `magic` | 4 bytes | `AUTP`, `GNRP` or `TAGP` |
+| `version` | `u8` | `1` |
+
+Then, for `AUTP`, `name` (`str`, the author's name); for `GNRP` and `TAGP`, `it`, `pt_br` and `en` (`str` each, the names in each language). The parse checks, in this order, rejecting with 400:
+
+1. The magic is the path's (`AUTP` for `/authors/`, `GNRP` for `/genres/`, `TAGP` for `/tags/`) and the version is 1 (`body: bad magic`, `body: bad version`).
+2. Each name in turn: its bytes are all there (`body: wrong length`), it is UTF-8 (`name: not UTF-8`, `pt_br: not UTF-8`…) and not empty (`name: empty`, `it: empty`…).
+3. No byte follows the last name (`body: wrong length`).
+
+| Case | Answer |
+|---|---|
+| New id | 201 with no body, the row created |
+| Existing id | 200 with no body, its names replaced (the same names change nothing) |
+| Bad id or body | 400 with the reason |
+| Missing or wrong token | 401 |
+
 ### Status codes
 
 | Code | When |
 |---|---|
 | 200 | Success |
-| 400 | Bad `since` or `lang`; a story id that isn't a UUID; a body that fails the parse; a `lang` not in `language` |
-| 401 | Missing or wrong bearer token on `POST /stories` or `DELETE /stories/<id>` |
+| 201 | A `PUT` that created its genre, tag or author |
+| 400 | Bad `since` or `lang`; a story id that isn't a UUID; a list id outside its rule; a body that fails the parse; a `lang` not in `language` |
+| 401 | Missing or wrong bearer token on `POST /stories`, `DELETE /stories/<id>` or a list `PUT` |
 | 404 | Any other path or method, or an unknown story id on `DELETE` |
 | 409 | `POST /stories` for a removed story, or without one of the story's published translations |
 | 500 | SQLite error |
@@ -260,9 +288,10 @@ postilla translate <folder> [--force] [--redo <lang>]   moderate the Italian, tr
 postilla narrate   <folder>                             narrate every language with target 1
 postilla publish   <folder>                             build the .tilla files, upload to R2, POST /stories
 postilla vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
+postilla lists push                                     upload stories/lists.json's missing or changed entries
 ```
 
-`translate`, `narrate` and `publish` read the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder, an unknown or repeated flag, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
+`translate`, `narrate` and `publish` read the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder or one too many, an unknown or repeated flag, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
 
 ### Story folder
 
@@ -323,6 +352,23 @@ Every command checks `story.json` before it does anything, and stops on the firs
 6. `translations` has `it`. Its `paragraphs` has at least 1 paragraph, every paragraph at least 1 sentence, and no sentence is empty.
 7. Every other translation has the same paragraph count as `it` and, paragraph by paragraph, the same sentence count; no title, subtitle or sentence is empty.
 8. The Italian is at most 20,000 characters, the narration limit: Unicode code points of its sentences, the unit Speechify counts in.
+
+### Catalogue
+
+`stories/lists.json`, versioned in this repo next to the story folders, holds every genre, tag and author with its names; it is the source of truth for them, and the servers' rows follow it. `publish` reads it as `<folder>/../lists.json` (the story folder's parent directory), `lists push` as `./stories/lists.json`:
+
+```json
+{
+  "genres": {"classici": {"it": "Classici", "pt_br": "Clássicos", "en": "Classics"}},
+  "tags": {"casa": {"it": "Casa", "pt_br": "Casa", "en": "Home"}},
+  "authors": {"collodi": "Carlo Collodi", "verga": "Giovanni Verga"}
+}
+```
+
+It has exactly the three members, each an object keyed by id: a genre or tag with its `it`, `pt_br` and `en` names, an author with its name. Every id follows the list id rule (1 to 64 bytes of `a`-`z`, `0`-`9` and `-`) and every name is non-empty. A file that breaks any of this stops the command naming the file (`stories/la-lupa/../lists.json: authors: 'Verga': not 1 to 64 of a-z, 0-9 and -`), before any request that changes anything. Without the file, `publish` uses the server's lists alone; `lists push` stops naming it.
+
+- **`publish`**: for the story's `genre`, each tag and `author`, an id the server lists with the same names needs nothing; one the server lacks, or names otherwise, is sent with `PUT` from the catalogue; one in neither stops the command (`author: 'calvino' not listed by the server or lists.json`) before any request that changes anything. The `PUT`s go after every check and every `.tilla` build, before the first upload, each printed as `listed <list>/<id>` (`listed authors/verga`); a `PUT` the server refuses stops the command with its status and reason line. Only the story's own entries are sent.
+- **`postilla lists push`**: sends every entry of the catalogue the server lacks or names otherwise, the same way, then exits 0; with nothing to send it prints `lists: the server has every entry`. It reads no story folder and needs only `POSTILLA_SERVER_URL` and `POSTILLA_AUTHOR_TOKEN`. Rows on the server that the catalogue doesn't have are left alone.
 
 ### `postilla translate`
 
@@ -430,7 +476,7 @@ The times, `audio_ms` and the sha256 of the input text go to the translation's `
 
 Builds every translation's `.tilla`, uploads the files and publishes the story. It checks first, and stops without uploading anything when any of these fail:
 
-- `genre`, every tag and `author` are listed by the server; every language in `translations` is in `language`.
+- `genre`, every tag and `author` are listed by the server or the catalogue ([Catalogue](#catalogue)); every language in `translations` is in `language`.
 - Every language with `translate` 1 is in `translations` (run `translate`).
 - Every language with `target` 1 has `audio` whose `text_sha256` matches its current text, and its `.opus` and `.flac` are in the folder (run `narrate` after changing the text).
 
@@ -448,7 +494,7 @@ A `.tilla` word is only a span, looked up by form; `dict.db` entry ids change be
 
 The CLI writes one `.tilla` per translation ([tilla.md](tilla.md)): the story-level fields, the translation's title, subtitle and sentences, its word spans by the word rule in tilla.md, `words`, `band_words`, and, for a narrated translation, `audio_ms`, `opus_sha256`, `opus_size` and the sentence times. `tilla.build` (`src/tilla.zig`) writes it, with its gzip and sha256, and refuses the inputs tilla.md lists under Reader rules. For `band_words` it tries each of `words.lookupKeys`'s keys against `form`, then `form_norm`, telling it which word opens its sentence; the first key that finds a row decides the word's band. That lookup is `tilla.Bands`, which `postilla vocab` calls too, so both count with the same SQL and the same keys. `dict.db` is opened only for the Italian original, read-only and with no pragmas, so the cached build is never written (no `-wal` or `-shm`, and a read-only file works); a `dict.db` that can't be opened or read fails the build, naming the dictionary, before any upload. The sha256 is taken of the `.tilla` before gzip, so an unchanged translation keeps its sha256, its key and its cursor whatever the gzip library or level does; the gzip needs no fixed settings.
 
-It uploads every translation's `.tilla.gz`, `.opus` and `.flac` to R2 under the keys in [Files in R2](#files-in-r2). Keys are content-addressed, so uploading a file that is already there writes the same bytes again. They go up one at a time, every `.tilla.gz` first, then the audio, each printed as `uploaded <key>` once R2 has it; an upload that fails after its retries stops the command naming the key, before `POST /stories`. Last, after every file is in R2, it sends `POST /stories` with every translation's `lang` and `sha256`, and the server takes the cursors, then prints `published <id>`. A non-200 answer is printed with the server's reason line and the command exits 1. A 409 for a missing published translation means the folder lacks a language the story was published in: add it back.
+Once every `.tilla` is built, it sends the catalogue's `PUT`s ([Catalogue](#catalogue)), then uploads every translation's `.tilla.gz`, `.opus` and `.flac` to R2 under the keys in [Files in R2](#files-in-r2). Keys are content-addressed, so uploading a file that is already there writes the same bytes again. They go up one at a time, every `.tilla.gz` first, then the audio, each printed as `uploaded <key>` once R2 has it; an upload that fails after its retries stops the command naming the key, before `POST /stories`. Last, after every file is in R2, it sends `POST /stories` with every translation's `lang` and `sha256`, and the server takes the cursors, then prints `published <id>`. A non-200 answer is printed with the server's reason line and the command exits 1. A 409 for a missing published translation means the folder lacks a language the story was published in: add it back.
 
 ### `postilla vocab`
 
@@ -528,7 +574,7 @@ BEGIN SELECT RAISE(ABORT, 'language ids are permanent'); END;
 
 A `POST /stories` runs in one `BEGIN IMMEDIATE` transaction: read the story's current rows (a removed story or a missing published translation stops it here), then, for each translation whose sha256 differs or whose row is new, read `coalesce(max(cursor), 0) + 1` and upsert. A removal runs the same way, setting `change` to 2 and a new cursor on every row of the story. The write lock keeps two concurrent publishes from taking the same cursor. A 4xx or any SQLite error rolls the transaction back, so a refused or failed write changes no row; the body is read and parsed before the transaction starts, so a slow client never holds the write lock.
 
-Startup creates the schema and inserts the initial rows with `INSERT OR IGNORE`, so a fresh `postilla.db` works with no manual step, and a row edited by hand keeps its edit across restarts. Later rows are added by hand with SQL. Startup sets `PRAGMA user_version = 1`, the schema version, and refuses to start (logged, exit 1) on a database whose `user_version` is above 1.
+Startup creates the schema and inserts the initial rows with `INSERT OR IGNORE`, so a fresh `postilla.db` works with no manual step, and a row edited by hand or by `PUT` keeps its edit across restarts. Later languages are added by hand with SQL; later genres, tags and authors with `PUT`, from the catalogue. Startup sets `PRAGMA user_version = 1`, the schema version, and refuses to start (logged, exit 1) on a database whose `user_version` is above 1.
 
 Migrations are compatible with the binary before them, so a rollback (`postilla-update` restoring the previous binary, or deploying an older tag) never meets a database it can't read:
 
@@ -557,16 +603,16 @@ Everything comes from env, read and checked once at startup. A missing required 
 | `POSTILLA_PORT` | `8080` | HTTP port |
 | `POSTILLA_BIND` | `127.0.0.1` | Bind address; TLS is the reverse proxy's job |
 | `POSTILLA_DB` | `./postilla.db` | SQLite path |
-| `POSTILLA_AUTHOR_TOKEN` | required | Bearer token for `POST /stories` and `DELETE /stories/<id>` |
+| `POSTILLA_AUTHOR_TOKEN` | required | Bearer token for `POST /stories`, `DELETE /stories/<id>` and the list `PUT`s |
 
 ### CLI
 
-[`cli.env.example`](../cli.env.example) lists every variable with its default. "Required" is for `translate`, `narrate` and `publish`; `vocab` needs none of them with a single cached `dict.db`, and only the R2 ones without it ([`postilla vocab`](#postilla-vocab)). Copy it to `cli.env`, which git ignores. The CLI loads `cli.env` from the current directory when it is there; a variable already set in the environment wins over the file. Its lines are `KEY=value`, with no quotes or escapes (the same form as `.env`); blank lines and lines starting with `#` are skipped, and a line without `=` stops the command naming its line number. An empty value counts as missing.
+[`cli.env.example`](../cli.env.example) lists every variable with its default. "Required" is for `translate`, `narrate` and `publish`; `vocab` needs none of them with a single cached `dict.db`, and only the R2 ones without it ([`postilla vocab`](#postilla-vocab)); `lists push` needs only `POSTILLA_SERVER_URL` and `POSTILLA_AUTHOR_TOKEN`. Copy it to `cli.env`, which git ignores. The CLI loads `cli.env` from the current directory when it is there; a variable already set in the environment wins over the file. Its lines are `KEY=value`, with no quotes or escapes (the same form as `.env`); blank lines and lines starting with `#` are skipped, and a line without `=` stops the command naming its line number. An empty value counts as missing.
 
 | Variable | Default | What it is |
 |---|---|---|
 | `POSTILLA_SERVER_URL` | required | Base URL of `postilla-server` (`https://api.example.com`) |
-| `POSTILLA_AUTHOR_TOKEN` | required | The server's bearer token, for `POST /stories` |
+| `POSTILLA_AUTHOR_TOKEN` | required | The server's bearer token, for `POST /stories` and the list `PUT`s |
 | `POSTILLA_OPENCODE_KEY` | required | OpenCode key, for Jev and DeepSeek |
 | `POSTILLA_OPENCODE_URL` | `https://opencode.ai/inference` | OpenCode's base URL; `translate` stops naming it when it has no `://` |
 | `POSTILLA_SPEECHIFY_KEY` | required | Speechify key |
@@ -607,6 +653,8 @@ Integration tests through the public entry points only (see `.agents/rules/testi
 `test/golden/` holds golden files: three `.tilla` (narrated Italian, its Portuguese, a standalone story with the word rule's edge cases) and one body of each wire format, produced from fixed inputs. `test/tilla.zig`, `server_read.zig` and `server_write.zig` compare fresh output with them byte for byte; on a difference they write `<name>.candidate` next to the reference and fail, and the reference changes only by renaming a reviewed candidate over it. `zig build test-formats` (`tools/check_formats.py`, CI's `formats` job) parses every golden file with its `docs/formats/*.ksy` and requires the parse to end at the file's last byte, so the specs and the writer can't drift apart. The learner app's reader tests read the same `.tilla` files.
 
 The fakes of OpenCode, Speechify and R2 take a `chaos` seed: each request then draws a fault from `harness.Chaos` (a 503 with `Retry-After: 0`, an answer lost after the fake acted on the request, a slow answer, a dropped connection, a cut upload, a short body), the same faults for the same seed. `cli_vocab.zig` runs `vocab` against a cached fixture `dict.db` with no other configuration; it calls no outside service, so it has no `chaos:` test (its download is `publish`'s, tested there). `cli_translate.zig`, `cli_narrate.zig` and `cli_publish.zig` each run their command under three seeds derived from the runner's `--seed` and check the outcome a user sees: exit 0 or 1, `story.json` never half-written, a narration that matches its files, a story never half-published in the feed, and a clean rerun that converges.
+
+The commands that talk to more than one server run in a `harness.Desk`: a production and a staging server, each behind a `harness.Proxy` (the CLI's `POSTILLA_SERVER_URL`, which forwards every request and, with a seed, draws the same `harness.Chaos` faults for the server's answers; `down` makes it a server that answers nothing but 503s), one `harness.Fake` for R2 that holds both story buckets with a fixture `dict.db`, and a temp current directory with `cli.env` (production) and `cli.staging.env` (staging). `cli_lists.zig` runs `lists push` and a `publish` that lists its author there, with a `chaos:` test that faults both the server and R2.
 
 `test/fuzz.zig` fuzzes the boundary parsers (`wire.parseStory`, `wire.StoryId.parse`, `wire.Reader.lang`) and the HTTP layer through the harness. `zig build test` replays each fuzz test's corpus; `zig build test -Dtest-file=test/fuzz.zig --fuzz=<runs>` fuzzes (the `fuzz` workflow runs 5M every Monday). SQLite and the audio codecs are static libraries, so the fuzzer's instrumentation stays out of their C code.
 

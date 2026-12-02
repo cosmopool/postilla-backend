@@ -15,6 +15,10 @@ What v1.0 has today, by spec section. Status: `done` · `partial` (what's missin
 | The CLI (`translate`, `narrate`, `publish`) | done | `publish` ran against staging and production (2026-11-27). |
 | Words: a sentence's capital looked up in lowercase first | done | Slice "sentence capitals" (2026-12-01): *La*, *A*, *E*, *Io*, *Nella* opening a sentence found an abbreviation, a letter or a name before the article, preposition or pronoun. Changes `band_words` of the published stories, so they need republishing with the next dictionary (slice 3). |
 | The CLI, `postilla vocab` | done | Slice "vocab report" (2026-12-01): words by NVdB band through `tilla.Bands`, shared with `band_words`. |
+| Lists without SSH: `PUT /authors/<id>`, `/genres/<id>`, `/tags/<id>`; the catalogue (`stories/lists.json`), `publish` creating the story's entries, `postilla lists push` | done | Slice 5, piece 1. Not on either server until a release with the `PUT`s is deployed; until then `publish` of a story whose author, genre or tag the server lacks (La Lupa's `verga`) fails at its `PUT` with 404. |
+| `--staging`, `postilla promote` | not started | Slice 5, piece 2. |
+| `postilla ship` | not started | Slice 5, piece 3. |
+| `postilla status` | not started | Slice 5, piece 4. |
 | Database, Configuration, Process, Deployment, Tests | done | |
 
 ## Next slices
@@ -39,6 +43,11 @@ In order. A slice moves its rows to `in progress` when it starts.
 2. **`postilla vocab`: the band report for adapting stories** (done 2026-12-01, slice "vocab report"): `postilla vocab <folder>` prints the Italian's words by band, the share outside band 1 and the words outside it, with the lookup `tilla.build` uses for `band_words` (now `tilla.Bands`). Offline with one cached `dict.db`. Found along the way: the production build (`dfae4ada…`) has a `form` row for the headword itself in only 16 of its 75,590 entries (*il*, *la*, *che*, *casa*, *legno*, *pezzo* have none; *legno* has only *legni* and *lignea*), so a word written as its headword counts as band 0 (band 0 is 57% of the first Pinocchio chapter's words) in `band_words` and in the app. Fixed in the postilla-content build on 2026-12-01 (every lemma is a form of itself; `corrections.tsv` gives NVdB bands to contractions and inflected forms the NVdB lists under another lemma); it reaches `band_words` and the app once slice 3 publishes that build.
 3. **postilla-content: publish `dict.db` from the build** ([content-handoff.md](content-handoff.md) §4). Pipeline written 2026-12-01: postilla-content's `release` workflow publishes a `dict-vX.Y.Z` tag's build to staging's bucket and, run by hand with the tag, the same `.gz` to production (`tools/publish_dict.sh`), with keys of its own (`cloudflare_account_token.content_build`, `content_build_staging`). Left to the owner: `tofu apply`, the `staging` and `production` GitHub environments with their secrets (infra/README.md), then the first tag; until then the 2026-11-27 build, uploaded by hand, is the current one.
 4. **postilla-content: `form_norm` and `word_norm` from the shared `words` module** (content-handoff.md §3). Changes the dictionary build, so `band_words` of stories published before it may differ from a later build's.
+5. **Publishing without SSH or juggling env files** (2026-12-02), in four pieces:
+   1. lists without SSH (done): the list `PUT`s on the server, the catalogue `stories/lists.json` (the startup rows plus `verga`), `publish` sending the story's missing or renamed entries before any upload, `postilla lists push`. Left to the owner: tag and deploy a release with the `PUT`s to staging, then production, before publishing La Lupa; then `postilla lists push` on each.
+   2. `--staging` on every command that talks to a server or R2, and `postilla promote` (production gets exactly what staging has): not started.
+   3. `postilla ship`: not started.
+   4. `postilla status`: not started.
 
 ## v1.2: Drafts
 

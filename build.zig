@@ -120,7 +120,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/harness.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "server", .module = server_mod }},
+        .imports = &.{ .{ .name = "server", .module = server_mod }, .{ .name = "cli", .module = cli_mod } },
     });
     const test_step = b.step("test", "Run the integration tests");
     // The configure phase is cached: without this, a file added to test/ is ignored

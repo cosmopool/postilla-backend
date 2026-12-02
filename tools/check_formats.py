@@ -19,7 +19,7 @@ formats = os.path.join(root, "docs", "formats")
 golden = os.path.join(root, "test", "golden")
 
 # Golden file → its format: a file name's prefix before the first `-` or `.`.
-FORMATS = {"tilla": "tilla", "stry": "stry", "feed": "feed", "lang": "lang", "gnrs": "gnrs", "tags": "tags", "auth": "auth"}
+FORMATS = {"tilla": "tilla", "stry": "stry", "feed": "feed", "lang": "lang", "gnrs": "gnrs", "tags": "tags", "auth": "auth", "autp": "autp", "gnrp": "gnrp", "tagp": "tagp"}
 
 
 def main():

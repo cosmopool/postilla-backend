@@ -1,5 +1,5 @@
-//! postilla: the authoring CLI (specification.md, The CLI). Each command works on one
-//! story folder: `translate`, `narrate`, `publish` and `vocab`.
+//! postilla: the authoring CLI (specification.md, The CLI). `translate`, `narrate`, `publish`
+//! and `vocab` work on one story folder; `lists push` on the catalogue.
 
 const std = @import("std");
 const Io = std.Io;
@@ -20,6 +20,7 @@ const usage =
     \\  narrate   <folder>                             narrate every language with target 1
     \\  publish   <folder>                             build the .tilla files, upload to R2, POST /stories
     \\  vocab     <folder>                             count the Italian's words by NVdB band, as the app shows
+    \\  lists push                                     upload stories/lists.json's missing or changed entries
     \\
     \\Run `postilla --help` for what each command does, the story folder and the configuration.
     \\
@@ -64,7 +65,9 @@ const help =
     \\      languages, that every language with translate 1 is translated and every
     \\      target is narrated from its current text, then builds one .tilla per
     \\      translation, uploads the .tilla.gz, .opus and .flac files to R2 and
-    \\      publishes the story with POST /stories.
+    \\      publishes the story with POST /stories. A genre, tag or author the
+    \\      server lacks, or names otherwise, is taken from <folder>/../lists.json
+    \\      (the catalogue) and sent with PUT before any upload.
     \\
     \\  vocab <folder>
     \\      Counts the Italian's words by NVdB band with dict.db, the same count
@@ -77,17 +80,23 @@ const help =
     \\      otherwise downloads the current one as publish does, which needs the
     \\      POSTILLA_R2_* variables. Run publish (or empty the cache) to update it.
     \\
+    \\  lists push
+    \\      Sends every genre, tag and author in stories/lists.json that the server
+    \\      lacks, or names otherwise, with PUT. Needs only POSTILLA_SERVER_URL and
+    \\      POSTILLA_AUTHOR_TOKEN.
+    \\
     \\Story folder:
     \\  story.json             the story: header fields, every translation,
     \\                         moderation scores, narration times
     \\  <lang>.opus, .flac     written by narrate
+    \\  ../lists.json          the catalogue: every genre, tag and author with its names
     \\
     \\Configuration:
     \\  Read from the environment, then from ./cli.env (KEY=value lines, # comments);
     \\  a variable set in the environment wins. See cli.env.example.
     \\  Required (vocab needs none of them with a cached dict.db, else only R2's):
     \\    POSTILLA_SERVER_URL            base URL of postilla-server
-    \\    POSTILLA_AUTHOR_TOKEN          the server's token, for POST /stories
+    \\    POSTILLA_AUTHOR_TOKEN          the server's token, for POST /stories and the list PUTs
     \\    POSTILLA_OPENCODE_KEY          OpenCode key (Jev, DeepSeek)
     \\    POSTILLA_SPEECHIFY_KEY         Speechify key
     \\    POSTILLA_R2_ACCOUNT_ID         Cloudflare account id
@@ -134,32 +143,189 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
         stdout.interface.writeAll("postilla " ++ server.version ++ "\n") catch {};
         return 0;
     }
-    const cmd = std.meta.stringToEnum(Command, if (args.len >= 3) args[1] else "") orelse .none;
-    var ok = (args.len == 3 and cmd != .none) or (args.len > 3 and cmd == .translate);
-    var force = false;
-    var redo: []const u8 = "";
-    var i: usize = 3;
-    while (ok and i < args.len) : (i += 1) {
-        if (!force and std.mem.eql(u8, args[i], "--force")) {
-            force = true;
-        } else if (redo.len == 0 and std.mem.eql(u8, args[i], "--redo") and i + 1 < args.len) {
-            i += 1;
-            redo = args[i];
-        } else ok = false;
+    const cmd = std.meta.stringToEnum(Command, if (args.len >= 2) args[1] else "") orelse .none;
+    var o: Options = .{};
+    var folders: std.ArrayList([]const u8) = .empty;
+    var ok = cmd != .none;
+    var i: usize = 2;
+    if (cmd == .lists) {
+        ok = args.len > 2 and std.mem.eql(u8, args[2], "push");
+        i = 3;
     }
+    while (ok and i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (cmd == .translate and !o.force and std.mem.eql(u8, arg, "--force")) {
+            o.force = true;
+        } else if (cmd == .translate and o.redo.len == 0 and std.mem.eql(u8, arg, "--redo") and i + 1 < args.len) {
+            i += 1;
+            o.redo = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            ok = false;
+        } else folders.append(arena, arg) catch {
+            ok = false;
+        };
+    }
+    ok = ok and folders.items.len == @as(usize, if (cmd == .lists) 0 else 1);
     if (!ok) {
         out.interface.writeAll(usage) catch {};
         return 2;
     }
-    return command(io, arena, env, cwd, args[2], &out.interface, cmd, force, redo) catch |err| fail(&out.interface, "{s}: {t}", .{ args[1], err });
+    const done = if (cmd == .lists)
+        listsPush(io, arena, env, cwd, &out.interface)
+    else
+        command(io, arena, env, cwd, folders.items[0], &out.interface, cmd, o);
+    return done catch |err| switch (err) {
+        error.Reported => 1,
+        else => fail(&out.interface, "{s}: {t}", .{ args[1], err }),
+    };
 }
 
-const Command = enum { none, translate, narrate, publish, vocab };
+const Command = enum { none, translate, narrate, publish, vocab, lists };
+
+/// What a command's flags ask for.
+const Options = struct {
+    /// translate: `--force`, `--redo <lang>`.
+    force: bool = false,
+    redo: []const u8 = "",
+};
 
 /// Prints one line naming what failed; returns exit code 1.
 fn fail(w: *Io.Writer, comptime format: []const u8, args: anytype) u8 {
     w.print(format ++ "\n", args) catch {};
     return 1;
+}
+
+/// Prints one line naming what failed; the command then exits 1.
+fn reported(w: *Io.Writer, comptime format: []const u8, args: anytype) error{Reported} {
+    w.print(format ++ "\n", args) catch {};
+    return error.Reported;
+}
+
+/// Adds the `KEY=value` lines of `name` in the current directory to `env`, under the
+/// variables `env` already has (specification.md, Configuration › CLI). No file adds nothing.
+fn loadEnv(io: Io, a: Allocator, cwd: Io.Dir, name: []const u8, env: *std.process.Environ.Map, w: *Io.Writer) !void {
+    const text = cwd.readFileAlloc(io, name, a, .limited(1 << 20)) catch |err| return if (err == error.FileNotFound) {} else err;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        n += 1;
+        if (line.len == 0 or line[0] == '#') continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse 0;
+        if (eq == 0) return reported(w, "{s}: line {d}: not KEY=value", .{ name, n });
+        if (!env.contains(line[0..eq])) try env.put(line[0..eq], line[eq + 1 ..]);
+    }
+}
+
+/// One row of a list: its names (genres and tags 3, authors and languages 1), and for a
+/// language its `target` and `translate`.
+const ListRow = struct { names: [3][]const u8 = @splat(""), flags: [2]u8 = @splat(0) };
+
+/// The genres, tags, authors and languages, by id: the server's, or the catalogue's
+/// (`lists.json`, without languages).
+const Lists = [4]std.StringArrayHashMapUnmanaged(ListRow);
+
+const list_paths = [4][]const u8{ "genres", "tags", "authors", "languages" };
+/// Each list's name count, and its `GET` and `PUT` body magics.
+const list_names = [4]usize{ 3, 3, 1, 1 };
+const list_magics = [4]*const [4]u8{ "GNRS", "TAGS", "AUTH", "LANG" };
+const put_magics = [3]*const [4]u8{ "GNRP", "TAGP", "AUTP" };
+
+/// The server's lists (`GET /genres`, `/tags`, `/authors`, `/languages`).
+fn getLists(io: Io, a: Allocator, server_url: []const u8, w: *Io.Writer) !Lists {
+    var lists: Lists = @splat(.empty);
+    for (&lists, list_paths, list_magics, list_names) |*l, path, magic, names| {
+        const res = try outbound.request(io, a, .{}, .GET, try std.fmt.allocPrint(a, "{s}/{s}", .{ server_url, path }), &.{}, "", "");
+        if (res.status != .ok) return reported(w, "GET /{s}: {d}", .{ path, @backingInt(res.status) });
+        var r: wire.Reader = .{ .buf = res.body };
+        try r.header(magic);
+        for (0..try r.int(u16)) |_| {
+            const list_id = try r.str();
+            var row: ListRow = .{};
+            for (row.names[0..names]) |*n| n.* = try r.str();
+            if (magic[0] == 'L') row.flags = .{ try r.int(u8), try r.int(u8) };
+            try l.put(a, list_id, row);
+        }
+    }
+    return lists;
+}
+
+/// The catalogue (specification.md, Catalogue): `path` in `dir`, checked, as `Lists`. With
+/// `optional`, a missing file is an empty catalogue. `shown` names it in a failure.
+fn readCatalogue(io: Io, a: Allocator, dir: Io.Dir, path: []const u8, shown: []const u8, optional: bool, w: *Io.Writer) !Lists {
+    var lists: Lists = @splat(.empty);
+    const text = dir.readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| {
+        if (optional and err == error.FileNotFound) return lists;
+        return reported(w, "{s}: {t}", .{ shown, err });
+    };
+    const Names = struct { it: []const u8, pt_br: []const u8, en: []const u8 };
+    const file = std.json.parseFromSliceLeaky(struct {
+        genres: std.json.ArrayHashMap(Names),
+        tags: std.json.ArrayHashMap(Names),
+        authors: std.json.ArrayHashMap([]const u8),
+    }, a, text, .{}) catch |err| return reported(w, "{s}: {t}", .{ shown, err });
+    for ([_]std.StringArrayHashMapUnmanaged(Names){ file.genres.map, file.tags.map }, 0..) |m, k| {
+        for (m.keys(), m.values()) |id, n| try lists[k].put(a, id, .{ .names = .{ n.it, n.pt_br, n.en } });
+    }
+    for (file.authors.map.keys(), file.authors.map.values()) |id, name| try lists[2].put(a, id, .{ .names = .{ name, "", "" } });
+    for (lists[0..3], list_paths[0..3], list_names[0..3]) |l, path_name, names| {
+        for (l.keys(), l.values()) |id, row| {
+            if (!wire.isListId(id)) return reported(w, "{s}: {s}: '{s}': not 1 to 64 of a-z, 0-9 and -", .{ shown, path_name, id });
+            for (row.names[0..names]) |n| if (n.len == 0 or !std.unicode.utf8ValidateSlice(n)) return reported(w, "{s}: {s}: '{s}': empty name", .{ shown, path_name, id });
+        }
+    }
+    return lists;
+}
+
+/// A `PUT /<list>/<id>` to send: the path without its slash, and the body.
+const Put = struct { path: []const u8, body: []const u8 };
+
+/// Appends to `puts` the `PUT` that makes the server's row `id` of list `k` (0 genres, 1 tags,
+/// 2 authors) what the catalogue says, unless it already is. Returns false when neither has `id`.
+fn plan(a: Allocator, server_lists: *const Lists, catalogue: *const Lists, k: usize, id: []const u8, puts: *std.ArrayList(Put)) !bool {
+    const have = server_lists[k].get(id);
+    const want = catalogue[k].get(id) orelse return have != null;
+    if (have) |h| {
+        for (h.names, want.names) |x, y| {
+            if (!std.mem.eql(u8, x, y)) break;
+        } else return true;
+    }
+    const names = want.names[0..list_names[k]];
+    var size: usize = 5;
+    for (names) |n| size += wire.strSize(n);
+    try puts.append(a, .{
+        .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ list_paths[k], id }),
+        .body = wire.writeNames(put_magics[k], names, try a.alloc(u8, size)),
+    });
+    return true;
+}
+
+/// Sends every `PUT` in `puts`, one at a time, printing `listed <list>/<id>` for each.
+fn putAll(io: Io, a: Allocator, server_url: []const u8, token: []const u8, puts: []const Put, w: *Io.Writer) !void {
+    const auth = try std.fmt.allocPrint(a, "Bearer {s}", .{token});
+    for (puts) |p| {
+        const res = outbound.request(io, a, .{}, .PUT, try std.fmt.allocPrint(a, "{s}/{s}", .{ server_url, p.path }), &.{.{ .name = "authorization", .value = auth }}, p.body, "") catch |err|
+            return reported(w, "PUT /{s}: {t}", .{ p.path, err });
+        if (res.status != .ok and res.status != .created) return reported(w, "PUT /{s}: {d} {s}", .{ p.path, @backingInt(res.status), std.mem.trimEnd(u8, res.body, "\n") });
+        try w.print("listed {s}\n", .{p.path});
+    }
+}
+
+/// `postilla lists push` (specification.md): every genre, tag and author in
+/// `stories/lists.json` that the server lacks, or names otherwise, goes up with `PUT`.
+fn listsPush(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, w: *Io.Writer) !u8 {
+    try loadEnv(io, a, cwd, "cli.env", env, w);
+    for ([_][]const u8{ "POSTILLA_SERVER_URL", "POSTILLA_AUTHOR_TOKEN" }) |name|
+        if (@as([]const u8, env.get(name) orelse "").len == 0) return reported(w, "{s}: required", .{name});
+    const server_url = env.get("POSTILLA_SERVER_URL").?;
+    const catalogue = try readCatalogue(io, a, cwd, "stories/lists.json", "stories/lists.json", false, w);
+    const lists = try getLists(io, a, server_url, w);
+    var puts: std.ArrayList(Put) = .empty;
+    for (0..3) |k| for (catalogue[k].keys()) |id| {
+        _ = try plan(a, &lists, &catalogue, k, id, &puts);
+    };
+    try putAll(io, a, server_url, env.get("POSTILLA_AUTHOR_TOKEN").?, puts.items, w);
+    if (puts.items.len == 0) try w.writeAll("lists: the server has every entry\n");
+    return 0;
 }
 
 /// Asks Jev (specification.md, Moderation) for the scores of `state`, in the order of
@@ -207,21 +373,13 @@ const system_message =
 /// or the server's lists and `translate`'s moderation and translations, `narrate`'s
 /// Speechify streams, or `publish`'s `.tilla` builds, uploads and last `POST /stories`.
 /// Nothing goes to OpenCode, Speechify or R2 until every check has passed.
-fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folder: []const u8, w: *Io.Writer, cmd: Command, force: bool, redo: []const u8) !u8 {
-    assert(cmd != .none);
+fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folder: []const u8, w: *Io.Writer, cmd: Command, opts: Options) !u8 {
+    assert(cmd != .none and cmd != .lists);
     const translate = cmd == .translate;
     const narrate = cmd == .narrate;
-    if (cwd.readFileAlloc(io, "cli.env", a, .limited(1 << 20))) |text| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var n: usize = 0;
-        while (lines.next()) |line| {
-            n += 1;
-            if (line.len == 0 or line[0] == '#') continue;
-            const eq = std.mem.indexOfScalar(u8, line, '=') orelse 0;
-            if (eq == 0) return fail(w, "cli.env: line {d}: not KEY=value", .{n});
-            if (!env.contains(line[0..eq])) try env.put(line[0..eq], line[eq + 1 ..]);
-        }
-    } else |err| if (err != error.FileNotFound) return err;
+    const force = opts.force;
+    const redo = opts.redo;
+    try loadEnv(io, a, cwd, "cli.env", env, w);
     for ([_][]const u8{
         "POSTILLA_SERVER_URL",    "POSTILLA_AUTHOR_TOKEN",     "POSTILLA_OPENCODE_KEY",         "POSTILLA_SPEECHIFY_KEY",
         "POSTILLA_R2_ACCOUNT_ID", "POSTILLA_R2_ACCESS_KEY_ID", "POSTILLA_R2_SECRET_ACCESS_KEY", "POSTILLA_R2_BUCKET",
@@ -363,25 +521,14 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         return 0;
     }
 
-    // The server's lists, each id with its `target` and `translate` (/languages only).
-    var lists: [4]std.StringArrayHashMapUnmanaged([2]u8) = @splat(.empty);
-    for (&lists, [_][]const u8{ "genres", "tags", "authors", "languages" }, [_]*const [4]u8{ "GNRS", "TAGS", "AUTH", "LANG" }, [_]usize{ 3, 3, 1, 1 }) |*l, path, magic, names| {
-        const res = try outbound.request(io, a, .{}, .GET, try std.fmt.allocPrint(a, "{s}/{s}", .{ server_url, path }), &.{}, "", "");
-        if (res.status != .ok) return fail(w, "GET /{s}: {d}", .{ path, @backingInt(res.status) });
-        var r: wire.Reader = .{ .buf = res.body };
-        try r.header(magic);
-        for (0..try r.int(u16)) |_| {
-            const list_id = try r.str();
-            for (0..names) |_| _ = try r.str();
-            try l.put(a, list_id, if (magic[0] == 'L') .{ try r.int(u8), try r.int(u8) } else .{ 0, 0 });
-        }
-    }
+    // The server's lists, each language with its `target` and `translate`.
+    const lists = try getLists(io, a, server_url, w);
     if (translate) {
         // The languages to do: translate 1, and missing or the one --redo names.
-        if (redo.len > 0 and (lists[3].get(redo) orelse [2]u8{ 0, 0 })[1] != 1) return fail(w, "--redo {s}: not a language with translate 1", .{redo});
+        if (redo.len > 0 and (lists[3].get(redo) orelse ListRow{}).flags[1] != 1) return fail(w, "--redo {s}: not a language with translate 1", .{redo});
         var todo: std.ArrayList([2][]const u8) = .empty;
-        for (lists[3].keys(), lists[3].values()) |lang, flags| {
-            if (flags[1] == 1 and (!translations.contains(lang) or std.mem.eql(u8, lang, redo)))
+        for (lists[3].keys(), lists[3].values()) |lang, row| {
+            if (row.flags[1] == 1 and (!translations.contains(lang) or std.mem.eql(u8, lang, redo)))
                 try todo.append(a, .{ lang, prompt_names.get(lang) orelse return fail(w, "{s}: no prompt name", .{lang}) });
         }
         if (todo.items.len == 0) return 0;
@@ -449,11 +596,11 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         return 0;
     }
     if (narrate) {
-        for (translations.keys()) |lang| if ((lists[3].get(lang) orelse [2]u8{ 0, 0 })[0] == 1 and !voices.has(lang)) return fail(w, "{s}: no voice", .{lang});
+        for (translations.keys()) |lang| if ((lists[3].get(lang) orelse ListRow{}).flags[0] == 1 and !voices.has(lang)) return fail(w, "{s}: no voice", .{lang});
         const url = try std.fmt.allocPrint(a, "{s}/v1/audio/stream/with-timestamps", .{speechify});
         const headers = [_]std.http.Header{.{ .name = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{env.get("POSTILLA_SPEECHIFY_KEY").?}) }};
         for (translations.keys(), translations.values()) |lang, *t| {
-            if ((lists[3].get(lang) orelse [2]u8{ 0, 0 })[0] != 1) continue;
+            if ((lists[3].get(lang) orelse ListRow{}).flags[0] != 1) continue;
             // The input, which is also what is hashed: sentences joined by a space, paragraphs
             // by a newline; and the code point each sentence starts at in it.
             var input: Io.Writer.Allocating = .init(a);
@@ -529,18 +676,21 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         }
         return 0;
     }
-    if (!lists[0].contains(story.genre)) return fail(w, "genre: '{s}' not listed by the server", .{story.genre});
-    for (story.tags) |tag| if (!lists[1].contains(tag)) return fail(w, "tags: '{s}' not listed by the server", .{tag});
-    if (story.author.len > 0 and !lists[2].contains(story.author)) return fail(w, "author: '{s}' not listed by the server", .{story.author});
-    for (lists[3].keys(), lists[3].values()) |lang, flags| {
-        if (flags[1] == 1 and !translations.contains(lang)) return fail(w, "{s}: missing, run translate", .{lang});
+    // The story's genre, tags and author: on the server, or in the catalogue, which wins.
+    const catalogue = try readCatalogue(io, a, dir, "../lists.json", try std.fmt.allocPrint(a, "{s}/../lists.json", .{folder}), true, w);
+    var puts: std.ArrayList(Put) = .empty;
+    if (!try plan(a, &lists, &catalogue, 0, story.genre, &puts)) return fail(w, "genre: '{s}' not listed by the server or lists.json", .{story.genre});
+    for (story.tags) |tag| if (!try plan(a, &lists, &catalogue, 1, tag, &puts)) return fail(w, "tags: '{s}' not listed by the server or lists.json", .{tag});
+    if (story.author.len > 0 and !try plan(a, &lists, &catalogue, 2, story.author, &puts)) return fail(w, "author: '{s}' not listed by the server or lists.json", .{story.author});
+    for (lists[3].keys(), lists[3].values()) |lang, row| {
+        if (row.flags[1] == 1 and !translations.contains(lang)) return fail(w, "{s}: missing, run translate", .{lang});
     }
 
     // Every translation's input, and the audio of each language with target 1.
     var inputs: std.ArrayList(tilla.Input) = .empty;
     var audio: std.ArrayList([2][]const u8) = .empty;
     for (translations.keys(), translations.values()) |lang, t| {
-        const flags = lists[3].get(lang) orelse return fail(w, "translations: '{s}' not in language", .{lang});
+        const flags = (lists[3].get(lang) orelse return fail(w, "translations: '{s}' not in language", .{lang})).flags;
         var in: tilla.Input = .{
             .id = id,
             .lang = try .fromText(lang),
@@ -593,6 +743,7 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         body.bytes(&built.sha256);
     }
     try uploads.appendSlice(a, audio.items);
+    try putAll(io, a, server_url, env.get("POSTILLA_AUTHOR_TOKEN").?, puts.items, w);
     for (uploads.items) |u| {
         const res = client.put(io, a, u[0], u[1]) catch |err| return fail(w, "upload {s}: {t}", .{ u[0], err });
         if (res.status != .ok) return fail(w, "upload {s}: {d}", .{ u[0], @backingInt(res.status) });

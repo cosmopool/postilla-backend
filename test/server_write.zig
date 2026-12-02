@@ -1,10 +1,12 @@
 const std = @import("std");
 const Io = std.Io;
+const server = @import("server");
 const harness = @import("harness");
 const Harness = harness.Harness;
 const Response = harness.Response;
 
 const io = std.testing.io;
+const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectEqualStrings = std.testing.expectEqualStrings;
 const expectEqualSlices = std.testing.expectEqualSlices;
@@ -540,4 +542,142 @@ test "golden STRY and FEED bodies" {
     try remove(&h, uuid(0x22));
     var buf: [4096]u8 = undefined;
     try harness.expectGolden("feed.bin", try getFeed(&h, "since=0&lang=it,pt-BR,en", &buf));
+}
+
+/// A `str` on the wire: u32 big-endian length, then the bytes.
+inline fn str(comptime s: []const u8) []const u8 {
+    return comptime &(std.mem.toBytes(std.mem.nativeToBig(u32, s.len)) ++ s[0..s.len].*);
+}
+
+/// A list body (`GET /genres`, `/tags`, `/authors`) for `path`, after checking it is a 200.
+fn getList(h: *const Harness, comptime path: []const u8, buf: []u8) ![]const u8 {
+    const r = try h.send("GET " ++ path ++ " HTTP/1.1", "", buf);
+    try expectEqual(200, r.status);
+    return r.body;
+}
+
+/// Sends `head` with `body` and expects `status` with no body.
+fn expectStatus(h: *const Harness, head: []const u8, body: []const u8, status: u16) !void {
+    var buf: [4096]u8 = undefined;
+    const r = try h.send(head, body, &buf);
+    try expectEqual(status, r.status);
+    try expectEqualStrings("", r.body);
+}
+
+const verga = "AUTP\x01" ++ str("Giovanni Verga");
+const fiaba = "GNRP\x01" ++ str("Fiaba") ++ str("Fábula") ++ str("Fairy tale");
+const mare = "TAGP\x01" ++ str("Mare") ++ str("Mar") ++ str("Sea");
+
+test "AC-13: a list PUT creates the row with 201, then updates its names with 200, and GET lists it; a seed row is updated too; no list row can be deleted" {
+    var h: Harness = undefined;
+    try h.start();
+    defer h.stop();
+
+    try expectStatus(&h, "PUT /authors/verga HTTP/1.1" ++ auth, verga, 201);
+    try expectStatus(&h, "PUT /genres/fiaba HTTP/1.1" ++ auth, fiaba, 201);
+    try expectStatus(&h, "PUT /tags/mare HTTP/1.1" ++ auth, mare, 201);
+    var buf: [4096]u8 = undefined;
+    try expectEqualSlices(u8, "AUTH\x01\x00\x02" ++ str("collodi") ++ str("Carlo Collodi") ++ str("verga") ++ str("Giovanni Verga"), try getList(&h, "/authors", &buf));
+    try expect(std.mem.find(u8, try getList(&h, "/genres", &buf), str("fiaba") ++ str("Fiaba") ++ str("Fábula") ++ str("Fairy tale")) != null);
+    try expect(std.mem.find(u8, try getList(&h, "/tags", &buf), str("mare") ++ str("Mare") ++ str("Mar") ++ str("Sea")) != null);
+
+    // The same id again updates its names, the same names again change nothing; both 200.
+    try expectStatus(&h, "PUT /authors/verga HTTP/1.1" ++ auth, "AUTP\x01" ++ str("G. Verga"), 200);
+    try expectStatus(&h, "PUT /authors/verga HTTP/1.1" ++ auth, "AUTP\x01" ++ str("G. Verga"), 200);
+    try expectStatus(&h, "PUT /authors/collodi HTTP/1.1" ++ auth, "AUTP\x01" ++ str("Collodi"), 200);
+    try expectStatus(&h, "PUT /genres/classici HTTP/1.1" ++ auth, "GNRP\x01" ++ str("Classici") ++ str("Clássicos") ++ str("Classic"), 200);
+    try expectEqualSlices(u8, "AUTH\x01\x00\x02" ++ str("collodi") ++ str("Collodi") ++ str("verga") ++ str("G. Verga"), try getList(&h, "/authors", &buf));
+    try expect(std.mem.find(u8, try getList(&h, "/genres", &buf), str("classici") ++ str("Classici") ++ str("Clássicos") ++ str("Classic")) != null);
+
+    // There is no DELETE: ids are permanent.
+    for ([_][]const u8{ "DELETE /authors/verga HTTP/1.1", "DELETE /genres/fiaba HTTP/1.1", "DELETE /tags/mare HTTP/1.1" }) |line| {
+        var head_buf: [256]u8 = undefined;
+        try expectReason(&h, try std.fmt.bufPrint(&head_buf, "{s}{s}", .{ line, auth }), "", 404, "not found\n");
+    }
+    try expect(std.mem.find(u8, try getList(&h, "/authors", &buf), str("verga")) != null);
+}
+
+test "AC-14: a list PUT without the right token gets an empty 401 and changes nothing; a path beyond the id is 404" {
+    var h: Harness = undefined;
+    try h.start();
+    defer h.stop();
+
+    var before: [3][]const u8 = undefined;
+    var bufs: [3][4096]u8 = undefined;
+    inline for (.{ "/authors", "/genres", "/tags" }, 0..) |path, i| before[i] = try getList(&h, path, &bufs[i]);
+    for ([_][]const u8{ "", "\r\nauthorization: Bearer wrong", "\r\nauthorization: Basic test-token" }) |header| {
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "PUT /authors/verga HTTP/1.1", verga },
+            .{ "PUT /genres/fiaba HTTP/1.1", fiaba },
+            .{ "PUT /tags/mare HTTP/1.1", mare },
+            .{ "PUT /authors/Not An Id HTTP/1.1", verga },
+        }) |case| {
+            var head_buf: [256]u8 = undefined;
+            try expectStatus(&h, try std.fmt.bufPrint(&head_buf, "{s}{s}", .{ case[0], header }), case[1], 401);
+        }
+    }
+    for ([_][]const u8{ "PUT /authors/verga/x HTTP/1.1", "PUT /genres HTTP/1.1", "PUT /tagsx/mare HTTP/1.1", "POST /authors/verga HTTP/1.1" }) |line| {
+        var head_buf: [256]u8 = undefined;
+        try expectReason(&h, try std.fmt.bufPrint(&head_buf, "{s}{s}", .{ line, auth }), verga, 404, "not found\n");
+    }
+    inline for (.{ "/authors", "/genres", "/tags" }, 0..) |path, i| {
+        var buf: [4096]u8 = undefined;
+        try expectEqualSlices(u8, before[i], try getList(&h, path, &buf));
+    }
+}
+
+test "AC-15: a list PUT with a bad id or body gets 400 with its reason and changes nothing" {
+    var h: Harness = undefined;
+    try h.start();
+    defer h.stop();
+
+    const long_id = rep('a', 65);
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "/authors/", verga, "id: not 1 to 64 of a-z, 0-9 and -\n" },
+        .{ "/authors/Verga", verga, "id: not 1 to 64 of a-z, 0-9 and -\n" },
+        .{ "/authors/ver_ga", verga, "id: not 1 to 64 of a-z, 0-9 and -\n" },
+        .{ "/authors/ver%20ga", verga, "id: not 1 to 64 of a-z, 0-9 and -\n" },
+        .{ "/tags/" ++ long_id, mare, "id: not 1 to 64 of a-z, 0-9 and -\n" },
+        .{ "/authors/verga", "AUTX\x01" ++ str("Giovanni Verga"), "body: bad magic\n" },
+        .{ "/genres/fiaba", mare, "body: bad magic\n" },
+        .{ "/authors/verga", "AUTP\x02" ++ str("Giovanni Verga"), "body: bad version\n" },
+        .{ "/authors/verga", "AUTP\x01", "body: wrong length\n" },
+        .{ "/authors/verga", "AUTP\x01\x00\x00\x00\x09Giovanni", "body: wrong length\n" },
+        .{ "/authors/verga", verga ++ "\x00", "body: wrong length\n" },
+        .{ "/genres/fiaba", "GNRP\x01" ++ str("Fiaba") ++ str("Fábula"), "body: wrong length\n" },
+        .{ "/authors/verga", "AUTP\x01" ++ str(""), "name: empty\n" },
+        .{ "/authors/verga", "AUTP\x01" ++ str("Verg\xe0"), "name: not UTF-8\n" },
+        .{ "/genres/fiaba", "GNRP\x01" ++ str("Fiaba") ++ str("") ++ str("Fairy tale"), "pt_br: empty\n" },
+        .{ "/tags/mare", "TAGP\x01" ++ str("Mare") ++ str("Mar") ++ str("\xff"), "en: not UTF-8\n" },
+    }) |case| {
+        var head_buf: [256]u8 = undefined;
+        try expectReason(&h, try std.fmt.bufPrint(&head_buf, "PUT {s} HTTP/1.1{s}", .{ case[0], auth }), case[1], 400, case[2]);
+    }
+    try expectReason(&h, "PUT /tags/" ++ rep('a', 64) ++ " HTTP/1.1" ++ auth, "TAGP\x01" ++ str("Mare") ++ str("Mar") ++ str(""), 400, "en: empty\n");
+
+    // A missing Content-Length, or one above 4096, is refused from the head alone.
+    const put = "PUT /authors/verga HTTP/1.1\r\nhost: test\r\nauthorization: Bearer " ++ harness.token ++ "\r\nconnection: close\r\n";
+    var buf: [4096]u8 = undefined;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ put ++ "\r\n" ++ verga, "body: length required\n" },
+        .{ put ++ "content-length: 4097\r\n\r\n", "body: too large\n" },
+    }) |case| {
+        const r = try Response.parse(try raw(&h, case[0], &buf));
+        try expectEqual(400, r.status);
+        try expectEqualStrings(case[1], r.body);
+    }
+    try expectEqualSlices(u8, "AUTH\x01\x00\x01" ++ str("collodi") ++ str("Carlo Collodi"), try getList(&h, "/authors", &buf));
+    try expect(std.mem.find(u8, try getList(&h, "/genres", &buf), str("fiaba")) == null);
+    try expect(std.mem.find(u8, try getList(&h, "/tags", &buf), str("mare")) == null);
+}
+
+test "golden AUTP, GNRP and TAGP bodies" {
+    var h: Harness = undefined;
+    try h.start();
+    defer h.stop();
+    var buf: [256]u8 = undefined;
+    try harness.expectGolden("autp.bin", server.wire.writeNames("AUTP", &.{"Giovanni Verga"}, &buf));
+    try harness.expectGolden("gnrp.bin", server.wire.writeNames("GNRP", &.{ "Fiaba", "Fábula", "Fairy tale" }, &buf));
+    try harness.expectGolden("tagp.bin", server.wire.writeNames("TAGP", &.{ "Mare", "Mar", "Sea" }, &buf));
+    try expectStatus(&h, "PUT /authors/verga HTTP/1.1" ++ auth, server.wire.writeNames("AUTP", &.{"Giovanni Verga"}, &buf), 201);
 }
