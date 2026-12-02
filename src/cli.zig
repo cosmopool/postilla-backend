@@ -1,5 +1,6 @@
 //! postilla: the authoring CLI (specification.md, The CLI). `translate`, `narrate`, `publish`
-//! and `vocab` work on one story folder; `lists push` on the catalogue.
+//! and `vocab` work on one story folder, `ship`, `promote` and `status` on several, and
+//! `lists push` on the catalogue.
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,6 +24,7 @@ const usage =
     \\  lists push                                     upload stories/lists.json's missing or changed entries
     \\  promote   <folder>...                          publish to production exactly what staging has
     \\  ship      <folder>...                          translate, narrate and publish what each folder lacks
+    \\  status    [folder...]                          where each story stands, locally and on both servers
     \\
     \\Run `postilla --help` for what each command does, the story folder and the configuration.
     \\
@@ -104,8 +106,16 @@ const help =
     \\      then promote). A folder that fails stops at that step with its line, and
     \\      ship goes on with the next; the exit code is 1 if any failed.
     \\
+    \\  status [folder...]
+    \\      One line per story (default: every folder under ./stories with a
+    \\      story.json): its translations, whether each target is narrated from its
+    \\      current text, and on staging and on production whether it is published
+    \\      and matches the local build (made with the cached dict.db, never
+    \\      downloaded). Needs only the two POSTILLA_SERVER_URLs; a server that
+    \\      doesn't answer is shown as unreachable. Writes nothing.
+    \\
     \\  --staging
-    \\      On every command but promote: read ./cli.staging.env instead of
+    \\      On every command but promote and status: read ./cli.staging.env instead of
     \\      ./cli.env, so the command talks to staging's server, bucket and dict
     \\      cache. The intended flow is publish --staging, check the app against
     \\      staging, then promote.
@@ -180,7 +190,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     }
     while (ok and i < args.len) : (i += 1) {
         const arg = args[i];
-        if (cmd != .promote and !o.staging and std.mem.eql(u8, arg, "--staging")) {
+        if (cmd != .promote and cmd != .status and !o.staging and std.mem.eql(u8, arg, "--staging")) {
             o.staging = true;
         } else if (cmd == .translate and !o.force and std.mem.eql(u8, arg, "--force")) {
             o.force = true;
@@ -197,6 +207,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     ok = ok and switch (cmd) {
         .lists => n == 0,
         .promote, .ship => n >= 1,
+        .status => true,
         else => n == 1,
     };
     if (!ok) {
@@ -207,6 +218,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
         .lists => listsPush(io, arena, env, cwd, &out.interface, o.staging),
         .promote => promote(io, arena, env, cwd, folders.items, &out.interface),
         .ship => ship(io, arena, env, cwd, folders.items, &out.interface, o.staging),
+        .status => statusReport(io, arena, env, cwd, folders.items, &out.interface),
         else => command(io, arena, env, cwd, folders.items[0], &out.interface, cmd, o),
     };
     return done catch |err| switch (err) {
@@ -215,7 +227,7 @@ pub fn run(io: Io, arena: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir,
     };
 }
 
-const Command = enum { none, translate, narrate, publish, vocab, lists, promote, ship };
+const Command = enum { none, translate, narrate, publish, vocab, lists, promote, ship, status };
 
 /// What a command's flags ask for.
 const Options = struct {
@@ -434,6 +446,159 @@ fn ship(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, folder
     return @intFromBool(failed);
 }
 
+/// `postilla status [folder...]` (specification.md): one line per story, from the folders, a
+/// local build with the cached `dict.db`, and each server's languages and feed. Writes nothing.
+fn statusReport(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, given: []const []const u8, w: *Io.Writer) !u8 {
+    // Staging, then production: each configuration, its server's languages and feed, and the
+    // cached dict.db its builds use. `state` is empty for a server that answered.
+    const Server = struct { name: []const u8, env: std.process.Environ.Map, state: []const u8 = "", languages: std.StringArrayHashMapUnmanaged(ListRow) = .empty, feed: Feed = .empty, dict: [:0]const u8 = "", no_dict: []const u8 = "" };
+    var servers = [2]Server{ .{ .name = "staging", .env = .init(a) }, .{ .name = "production", .env = env.* } };
+    try loadEnv(io, a, cwd, "cli.staging.env", &servers[0].env, w);
+    try loadEnv(io, a, cwd, "cli.env", &servers[1].env, w);
+    for (&servers) |*sv| {
+        const dict_env = sv.env.get("POSTILLA_DICT_DIR") orelse "";
+        const dict_dir = if (dict_env.len > 0) dict_env else "./dict";
+        var builds: usize = 0;
+        if (cwd.openDir(io, dict_dir, .{ .iterate = true })) |d| {
+            defer d.close(io);
+            var entries = d.iterate();
+            while (try entries.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".db")) {
+                builds += 1;
+                sv.dict = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dict_dir, e.name }, 0);
+            };
+        } else |_| {}
+        if (builds != 1) sv.no_dict = try std.fmt.allocPrint(a, "no single dict.db in {s}", .{dict_dir});
+
+        const url = sv.env.get("POSTILLA_SERVER_URL") orelse "";
+        if (url.len == 0) {
+            sv.state = "not configured";
+            continue;
+        }
+        var quiet: Io.Writer = .failing;
+        const lists = getLists(io, a, url, &quiet) catch |err| {
+            sv.state = try std.fmt.allocPrint(a, "unreachable ({s})", .{if (err == error.Reported) "a list request failed" else @errorName(err)});
+            continue;
+        };
+        sv.languages = lists[3];
+        var why: []const u8 = "";
+        sv.feed = getFeed(io, a, url, lists[3].keys(), &why) catch |err| {
+            sv.state = if (err == error.Failed) try std.fmt.allocPrint(a, "unreachable ({s})", .{why}) else return err;
+            continue;
+        };
+    }
+    // The languages, with their target and translate: production's, else staging's.
+    const languages = if (servers[1].state.len == 0) &servers[1].languages else &servers[0].languages;
+
+    var folders: std.ArrayList([]const u8) = .empty;
+    try folders.appendSlice(a, given);
+    if (given.len == 0) {
+        var stories = cwd.openDir(io, "stories", .{ .iterate = true }) catch |err| return reported(w, "stories: {t}", .{err});
+        defer stories.close(io);
+        var entries = stories.iterate();
+        while (try entries.next(io)) |e| {
+            if (e.kind != .directory) continue;
+            const folder = try std.fmt.allocPrint(a, "stories/{s}", .{e.name});
+            if (cwd.access(io, try std.fmt.allocPrint(a, "{s}/story.json", .{folder}), .{})) |_| try folders.append(a, folder) else |_| {}
+        }
+        std.mem.sort([]const u8, folders.items, {}, struct {
+            fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lessThan);
+    }
+
+    var buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const o = &stdout.interface;
+    for (folders.items) |folder| {
+        try o.print("{s}: ", .{folder});
+        var dir = cwd.openDir(io, folder, .{}) catch |err| {
+            try o.print("{t}\n", .{err});
+            continue;
+        };
+        defer dir.close(io);
+        var why: []const u8 = "";
+        const story = loadStory(io, a, dir, folder, &why) catch |err| {
+            try o.print("{s}\n", .{if (err == error.Invalid) why else @errorName(err)});
+            continue;
+        };
+        const id = wire.StoryId.parse(story.id) catch {
+            try o.writeAll("story.json: id: not a UUID\n");
+            continue;
+        };
+        const translations = story.translations.map;
+
+        try o.writeAll("translated");
+        for (translations.keys()) |lang| try o.print(" {s}", .{lang});
+        for (languages.keys(), languages.values()) |lang, row| {
+            if (row.flags[1] == 1 and !translations.contains(lang)) try o.print(", {s} missing", .{lang});
+        }
+        // Each target: narrated from its current text with both files, stale, or not narrated.
+        try o.writeAll("; narrated");
+        var targets: usize = 0;
+        for (translations.keys(), translations.values()) |lang, t| {
+            if ((languages.get(lang) orelse ListRow{}).flags[0] != 1 and t.audio == null) continue;
+            targets += 1;
+            var text: Sha256 = .init(.{});
+            for (t.paragraphs, 0..) |p, i| for (p, 0..) |sentence, j| {
+                text.update(if (j > 0) " " else if (i > 0) "\n" else "");
+                text.update(sentence);
+            };
+            var files = true;
+            for ([_][]const u8{ "opus", "flac" }) |ext| {
+                dir.access(io, try std.fmt.allocPrint(a, "{s}.{s}", .{ lang, ext }), .{}) catch {
+                    files = false;
+                };
+            }
+            const state = if (t.audio == null) "no" else if (!std.mem.eql(u8, t.audio.?.text_sha256, &std.fmt.bytesToHex(text.finalResult(), .lower))) "stale" else if (!files) "files missing" else "yes";
+            try o.print(" {s} {s}", .{ lang, state });
+        }
+        if (targets == 0) try o.writeAll(" none");
+
+        for (&servers) |*sv| {
+            try o.print("; {s} ", .{sv.name});
+            if (sv.state.len > 0) {
+                try o.writeAll(sv.state);
+                continue;
+            }
+            var published: usize = 0;
+            var removed: usize = 0;
+            for (sv.feed.keys(), sv.feed.values()) |key, p| {
+                if (!std.mem.eql(u8, key[0..16], &id.bytes)) continue;
+                published += @intFromBool(p.change == 1);
+                removed += @intFromBool(p.change == 2);
+            }
+            if (published == 0) {
+                try o.writeAll(if (removed > 0) "removed" else "not published");
+                continue;
+            }
+            // Compare with what publish would build here, with this server's dict.db.
+            if (sv.no_dict.len > 0) {
+                try o.print("published, not compared ({s})", .{sv.no_dict});
+                continue;
+            }
+            const prepared = prepare(io, a, dir, folder, &story, id, &sv.languages, &why) catch |err| {
+                try o.print("published, not compared ({s})", .{if (err == error.Invalid) why else @errorName(err)});
+                continue;
+            };
+            var same = published == prepared.inputs.len;
+            for (prepared.inputs) |in| {
+                const built = tilla.build(a, in, sv.dict) catch |err| {
+                    why = try std.fmt.allocPrint(a, "{s}.tilla: {t}", .{ in.lang.text(), err });
+                    same = false;
+                    break;
+                };
+                const p = sv.feed.get(feedKey(id, in.lang)) orelse Published{};
+                same = same and p.change == 1 and std.mem.eql(u8, &p.sha256, &built.sha256);
+            } else why = "";
+            try o.print("published, {s}", .{if (why.len > 0) why else if (same) "matches local" else "differs from local"});
+        }
+        try o.writeAll("\n");
+    }
+    try o.flush();
+    return 0;
+}
+
 /// `postilla lists push` (specification.md): every genre, tag and author in
 /// `stories/lists.json` that the server lacks, or names otherwise, goes up with `PUT`.
 fn listsPush(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, w: *Io.Writer, staging: bool) !u8 {
@@ -532,51 +697,11 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
 
     var dir = cwd.openDir(io, folder, .{}) catch |err| return fail(w, "{s}: {t}", .{ folder, err });
     defer dir.close(io);
-    const json = dir.readFileAlloc(io, "story.json", a, .limited(1 << 24)) catch |err| return fail(w, "{s}/story.json: {t}", .{ folder, err });
-    var story = std.json.parseFromSliceLeaky(struct {
-        id: []const u8,
-        level: u8,
-        genre: []const u8,
-        tags: []const []const u8,
-        work: []const u8,
-        part: u16,
-        author: []const u8,
-        adapted: u8,
-        license: []const u8,
-        moderation: ?struct { none: f64, homophobic: f64, racist: f64, sexist: f64, religious: f64, other_hate: f64, forced: bool } = null,
-        translations: std.json.ArrayHashMap(struct {
-            title: []const u8,
-            subtitle: []const u8,
-            paragraphs: []const []const []const u8,
-            audio: ?struct { audio_ms: u32, text_sha256: []const u8, times: []const []const [2]u32 } = null,
-        }),
-    }, a, json, .{}) catch |err| return fail(w, "story.json: {t}", .{err});
+    var why: []const u8 = "";
+    var story = loadStory(io, a, dir, folder, &why) catch |err| return if (err == error.Invalid) fail(w, "{s}", .{why}) else err;
     const id = try wire.StoryId.parse(story.id);
     const translations = story.translations.map;
-
-    var ascii = true;
-    for (story.license) |ch| ascii = ascii and ch < 0x80;
-    const broken: []const u8 = if (story.genre.len == 0) "genre: empty" else if (story.license.len == 0) "license: empty" else if (!ascii) "license: not ASCII" else if (story.level < 1 or story.level > 6) "level: not 1 to 6" else if (story.adapted > 1) "adapted: not 0 or 1" else if ((story.work.len == 0) != (story.part == 0)) "work: empty but part isn't 0, or the reverse" else if (story.adapted == 1 and story.author.len == 0) "adapted: 1 without an author" else "";
-    if (broken.len > 0) return fail(w, "story.json: {s}", .{broken});
-    for (story.tags, 0..) |tag, i| {
-        if (tag.len == 0) return fail(w, "story.json: tags: empty", .{});
-        for (story.tags[0..i]) |prev| if (std.mem.eql(u8, prev, tag)) return fail(w, "story.json: tags: '{s}' repeated", .{tag});
-    }
-    const it = translations.get("it") orelse return fail(w, "story.json: translations: no 'it'", .{});
-    if (it.paragraphs.len == 0) return fail(w, "story.json: it: no paragraphs", .{});
-    for (translations.keys(), translations.values()) |lang, t| {
-        if (t.title.len == 0 or t.subtitle.len == 0) return fail(w, "story.json: {s}: empty title or subtitle", .{lang});
-        if (t.paragraphs.len != it.paragraphs.len) return fail(w, "story.json: {s}: paragraph count differs from it", .{lang});
-        for (t.paragraphs, it.paragraphs) |p, it_p| {
-            if (p.len == 0 or p.len != it_p.len) return fail(w, "story.json: {s}: sentence count differs from it", .{lang});
-            for (p) |s| if (s.len == 0) return fail(w, "story.json: {s}: empty sentence", .{lang});
-        }
-    }
-    var chars: usize = 0;
-    for (it.paragraphs) |p| for (p) |s| {
-        chars += try std.unicode.utf8CountCodepoints(s);
-    };
-    if (chars > 20_000) return fail(w, "story.json: it: {d} characters, above 20 000", .{chars});
+    const it = translations.get("it").?;
 
     if (cmd == .vocab) {
         // The cached build when it is the only one, with no network; else the current one
@@ -819,11 +944,117 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         if (row.flags[1] == 1 and !translations.contains(lang)) return fail(w, "{s}: missing, run translate", .{lang});
     }
 
-    // Every translation's input, and the audio of each language with target 1.
+    const prepared = prepare(io, a, dir, folder, &story, id, &lists[3], &why) catch |err| return if (err == error.Invalid) fail(w, "{s}", .{why}) else err;
+    const inputs = prepared.inputs;
+    const audio = prepared.audio;
+
+    const dict = dictPath(io, a, cwd, client, dict_dir) catch |err| return fail(w, "dict: {t}", .{err});
+    var uploads: std.ArrayList([2][]const u8) = .empty;
+    var body: wire.Writer = .{ .buf = try a.alloc(u8, 22 + 40 * inputs.len) };
+    body.header("STRY");
+    body.bytes(&id.bytes);
+    body.int(u8, @intCast(inputs.len));
+    var shas: std.ArrayList([32]u8) = .empty;
+    for (inputs) |*in| {
+        const built = tilla.build(a, in.*, dict) catch |err| return fail(w, "{s}.tilla: {t} (dict.db {s})", .{ in.lang.text(), err, dict });
+        try uploads.append(a, .{ try std.fmt.allocPrint(a, "stories/{s}/{s}/{s}.tilla.gz", .{ &id.text(), in.lang.text(), &std.fmt.bytesToHex(built.sha256, .lower) }), built.gz });
+        try shas.append(a, built.sha256);
+        body.bytes(&in.lang.bytes);
+        body.bytes(&built.sha256);
+    }
+    if (opts.staging_url.len > 0) {
+        // promote: staging has every translation published, as built here.
+        const staging = getFeed(io, a, opts.staging_url, translations.keys(), &why) catch |err|
+            return if (err == error.Failed) fail(w, "staging: GET /stories: {s}", .{why}) else err;
+        for (inputs, shas.items) |*in, sha| {
+            const got = staging.get(feedKey(id, in.lang)) orelse Published{};
+            if (got.change != 1) return fail(w, "{s}: not on staging, run publish --staging", .{in.lang.text()});
+            if (!std.mem.eql(u8, &got.sha256, &sha)) return fail(w, "{s}: differs from staging, run publish --staging", .{in.lang.text()});
+        }
+    }
+    try uploads.appendSlice(a, audio);
+    try putAll(io, a, server_url, env.get("POSTILLA_AUTHOR_TOKEN").?, puts.items, w);
+    for (uploads.items) |u| {
+        const res = client.put(io, a, u[0], u[1]) catch |err| return fail(w, "upload {s}: {t}", .{ u[0], err });
+        if (res.status != .ok) return fail(w, "upload {s}: {d}", .{ u[0], @backingInt(res.status) });
+        try w.print("uploaded {s}\n", .{u[0]});
+    }
+
+    const auth = try std.fmt.allocPrint(a, "Bearer {s}", .{env.get("POSTILLA_AUTHOR_TOKEN").?});
+    const res = try outbound.request(io, a, .{}, .POST, try std.fmt.allocPrint(a, "{s}/stories", .{server_url}), &.{.{ .name = "authorization", .value = auth }}, body.written(), "");
+    if (res.status != .ok) return fail(w, "POST /stories: {d} {s}", .{ @backingInt(res.status), std.mem.trimEnd(u8, res.body, "\n") });
+    try w.print("published {s}\n", .{&id.text()});
+    return 0;
+}
+
+/// `story.json` (specification.md, Story folder).
+const Story = struct {
+    id: []const u8,
+    level: u8,
+    genre: []const u8,
+    tags: []const []const u8,
+    work: []const u8,
+    part: u16,
+    author: []const u8,
+    adapted: u8,
+    license: []const u8,
+    moderation: ?struct { none: f64, homophobic: f64, racist: f64, sexist: f64, religious: f64, other_hate: f64, forced: bool } = null,
+    translations: std.json.ArrayHashMap(struct {
+        title: []const u8,
+        subtitle: []const u8,
+        paragraphs: []const []const []const u8,
+        audio: ?struct { audio_ms: u32, text_sha256: []const u8, times: []const []const [2]u32 } = null,
+    }),
+};
+
+/// Sets `why` to the line naming what is wrong; the caller prints it or shows it.
+fn invalid(a: Allocator, why: *[]const u8, comptime format: []const u8, args: anytype) error{ Invalid, OutOfMemory } {
+    why.* = try std.fmt.allocPrint(a, format, args);
+    return error.Invalid;
+}
+
+/// Reads `story.json` in `dir` and checks its rules (specification.md, Story folder), stopping
+/// on the first it breaks with `why` naming it.
+fn loadStory(io: Io, a: Allocator, dir: Io.Dir, folder: []const u8, why: *[]const u8) !Story {
+    const json = dir.readFileAlloc(io, "story.json", a, .limited(1 << 24)) catch |err| return invalid(a, why, "{s}/story.json: {t}", .{ folder, err });
+    const story = std.json.parseFromSliceLeaky(Story, a, json, .{}) catch |err| return invalid(a, why, "story.json: {t}", .{err});
+
+    const translations = story.translations.map;
+
+    var ascii = true;
+    for (story.license) |ch| ascii = ascii and ch < 0x80;
+    const broken: []const u8 = if (story.genre.len == 0) "genre: empty" else if (story.license.len == 0) "license: empty" else if (!ascii) "license: not ASCII" else if (story.level < 1 or story.level > 6) "level: not 1 to 6" else if (story.adapted > 1) "adapted: not 0 or 1" else if ((story.work.len == 0) != (story.part == 0)) "work: empty but part isn't 0, or the reverse" else if (story.adapted == 1 and story.author.len == 0) "adapted: 1 without an author" else "";
+    if (broken.len > 0) return invalid(a, why, "story.json: {s}", .{broken});
+    for (story.tags, 0..) |tag, i| {
+        if (tag.len == 0) return invalid(a, why, "story.json: tags: empty", .{});
+        for (story.tags[0..i]) |prev| if (std.mem.eql(u8, prev, tag)) return invalid(a, why, "story.json: tags: '{s}' repeated", .{tag});
+    }
+    const it = translations.get("it") orelse return invalid(a, why, "story.json: translations: no 'it'", .{});
+    if (it.paragraphs.len == 0) return invalid(a, why, "story.json: it: no paragraphs", .{});
+    for (translations.keys(), translations.values()) |lang, t| {
+        if (t.title.len == 0 or t.subtitle.len == 0) return invalid(a, why, "story.json: {s}: empty title or subtitle", .{lang});
+        if (t.paragraphs.len != it.paragraphs.len) return invalid(a, why, "story.json: {s}: paragraph count differs from it", .{lang});
+        for (t.paragraphs, it.paragraphs) |p, it_p| {
+            if (p.len == 0 or p.len != it_p.len) return invalid(a, why, "story.json: {s}: sentence count differs from it", .{lang});
+            for (p) |s| if (s.len == 0) return invalid(a, why, "story.json: {s}: empty sentence", .{lang});
+        }
+    }
+    var chars: usize = 0;
+    for (it.paragraphs) |p| for (p) |s| {
+        chars += try std.unicode.utf8CountCodepoints(s);
+    };
+    if (chars > 20_000) return invalid(a, why, "story.json: it: {d} characters, above 20 000", .{chars});
+    return story;
+}
+
+/// What publish builds and uploads: every translation's `tilla.Input`, and each language with
+/// `target` 1 in `languages` its `.opus` and `.flac` as (R2 key, bytes). A narration that isn't of
+/// the current text, or a missing audio file, stops it with `why` naming what to run.
+fn prepare(io: Io, a: Allocator, dir: Io.Dir, folder: []const u8, story: *const Story, id: wire.StoryId, languages: *const std.StringArrayHashMapUnmanaged(ListRow), why: *[]const u8) !struct { inputs: []tilla.Input, audio: []const [2][]const u8 } {
     var inputs: std.ArrayList(tilla.Input) = .empty;
     var audio: std.ArrayList([2][]const u8) = .empty;
-    for (translations.keys(), translations.values()) |lang, t| {
-        const flags = (lists[3].get(lang) orelse return fail(w, "translations: '{s}' not in language", .{lang})).flags;
+    for (story.translations.map.keys(), story.translations.map.values()) |lang, t| {
+        const flags = (languages.get(lang) orelse return invalid(a, why, "translations: '{s}' not in language", .{lang})).flags;
         var in: tilla.Input = .{
             .id = id,
             .lang = try .fromText(lang),
@@ -848,11 +1079,11 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
                 text.update(s);
             };
             if (t.audio == null or !std.mem.eql(u8, t.audio.?.text_sha256, &std.fmt.bytesToHex(text.finalResult(), .lower)))
-                return fail(w, "{s}: no narration of the current text, run narrate", .{lang});
+                return invalid(a, why, "{s}: no narration of the current text, run narrate", .{lang});
             var sha: [2][32]u8 = undefined;
             for (&sha, [_][]const u8{ "opus", "flac" }) |*h, ext| {
                 const name = try std.fmt.allocPrint(a, "{s}.{s}", .{ lang, ext });
-                const file = dir.readFileAlloc(io, name, a, .unlimited) catch |err| return fail(w, "{s}/{s}: {t}, run narrate", .{ folder, name, err });
+                const file = dir.readFileAlloc(io, name, a, .unlimited) catch |err| return invalid(a, why, "{s}/{s}: {t}, run narrate", .{ folder, name, err });
                 Sha256.hash(file, h, .{});
                 try audio.append(a, .{ try std.fmt.allocPrint(a, "stories/{s}/{s}/{s}.{s}", .{ &id.text(), lang, &std.fmt.bytesToHex(h.*, .lower), ext }), file });
             }
@@ -862,45 +1093,7 @@ fn command(io: Io, a: Allocator, env: *std.process.Environ.Map, cwd: Io.Dir, fol
         }
         try inputs.append(a, in);
     }
-
-    const dict = dictPath(io, a, cwd, client, dict_dir) catch |err| return fail(w, "dict: {t}", .{err});
-    var uploads: std.ArrayList([2][]const u8) = .empty;
-    var body: wire.Writer = .{ .buf = try a.alloc(u8, 22 + 40 * inputs.items.len) };
-    body.header("STRY");
-    body.bytes(&id.bytes);
-    body.int(u8, @intCast(inputs.items.len));
-    var shas: std.ArrayList([32]u8) = .empty;
-    for (inputs.items) |*in| {
-        const built = tilla.build(a, in.*, dict) catch |err| return fail(w, "{s}.tilla: {t} (dict.db {s})", .{ in.lang.text(), err, dict });
-        try uploads.append(a, .{ try std.fmt.allocPrint(a, "stories/{s}/{s}/{s}.tilla.gz", .{ &id.text(), in.lang.text(), &std.fmt.bytesToHex(built.sha256, .lower) }), built.gz });
-        try shas.append(a, built.sha256);
-        body.bytes(&in.lang.bytes);
-        body.bytes(&built.sha256);
-    }
-    if (opts.staging_url.len > 0) {
-        // promote: staging has every translation published, as built here.
-        var why: []const u8 = "";
-        const staging = getFeed(io, a, opts.staging_url, translations.keys(), &why) catch |err|
-            return if (err == error.Failed) fail(w, "staging: GET /stories: {s}", .{why}) else err;
-        for (inputs.items, shas.items) |*in, sha| {
-            const got = staging.get(feedKey(id, in.lang)) orelse Published{};
-            if (got.change != 1) return fail(w, "{s}: not on staging, run publish --staging", .{in.lang.text()});
-            if (!std.mem.eql(u8, &got.sha256, &sha)) return fail(w, "{s}: differs from staging, run publish --staging", .{in.lang.text()});
-        }
-    }
-    try uploads.appendSlice(a, audio.items);
-    try putAll(io, a, server_url, env.get("POSTILLA_AUTHOR_TOKEN").?, puts.items, w);
-    for (uploads.items) |u| {
-        const res = client.put(io, a, u[0], u[1]) catch |err| return fail(w, "upload {s}: {t}", .{ u[0], err });
-        if (res.status != .ok) return fail(w, "upload {s}: {d}", .{ u[0], @backingInt(res.status) });
-        try w.print("uploaded {s}\n", .{u[0]});
-    }
-
-    const auth = try std.fmt.allocPrint(a, "Bearer {s}", .{env.get("POSTILLA_AUTHOR_TOKEN").?});
-    const res = try outbound.request(io, a, .{}, .POST, try std.fmt.allocPrint(a, "{s}/stories", .{server_url}), &.{.{ .name = "authorization", .value = auth }}, body.written(), "");
-    if (res.status != .ok) return fail(w, "POST /stories: {d} {s}", .{ @backingInt(res.status), std.mem.trimEnd(u8, res.body, "\n") });
-    try w.print("published {s}\n", .{&id.text()});
-    return 0;
+    return .{ .inputs = inputs.items, .audio = audio.items };
 }
 
 /// The current `dict.db` build in `dir`, downloaded from R2 unless it is there

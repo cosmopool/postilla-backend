@@ -281,7 +281,7 @@ Then, for `AUTP`, `name` (`str`, the author's name); for `GNRP` and `TAGP`, `it`
 
 ## The CLI
 
-`postilla <command> <folder>` works on one story folder. Each command reads `story.json` in the folder and writes its results back there (except `vocab`, which only reads), so the folder is the state between commands: any command can be rerun on its own, and you read and edit the files between them. Keep the story folders in git.
+`postilla <command> <folder>` works on one story folder (`ship`, `promote` and `status` on several, `lists push` on the catalogue). Each story command reads `story.json` in the folder and writes its results back there (except `vocab`, which only reads), so the folder is the state between commands: any command can be rerun on its own, and you read and edit the files between them. Keep the story folders in git.
 
 ```
 postilla translate <folder> [--force] [--redo <lang>]   moderate the Italian, translate the missing languages
@@ -291,11 +291,12 @@ postilla vocab     <folder>                             count the Italian's word
 postilla lists push                                     upload stories/lists.json's missing or changed entries
 postilla promote   <folder>...                          publish to production exactly what staging has
 postilla ship      <folder>...                          translate, narrate and publish what each folder lacks
+postilla status    [folder...]                          where each story stands, locally and on both servers
 ```
 
-Every command but `promote` also takes `--staging`, anywhere after the command name ([Staging and production](#staging-and-production)).
+Every command but `promote` and `status` also takes `--staging`, anywhere after the command name ([Staging and production](#staging-and-production)).
 
-`translate`, `narrate` and `publish` read the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder or one too many, an unknown or repeated flag, `--staging` on `promote`, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
+`translate`, `narrate` and `publish` read the lists from the server's public endpoints (`GET /languages`, `GET /genres`, `GET /tags`, `GET /authors` at `POSTILLA_SERVER_URL`), so it never needs `postilla.db`. A command that fails prints one line naming the step and the reason and exits non-zero, leaving `story.json` as it was before that step. The exit code is 0 on success, 1 on any failure and 2 for a usage error (an unknown command, a missing folder or one too many, an unknown or repeated flag, `--staging` on `promote` or `status`, or `--redo` without a language). `postilla --help` (or `-h`, or `help`) prints what each command does, the story folder, the configuration and the exit codes to stdout and exits 0; a usage error prints the short usage to stderr and points to `--help`. `postilla --version` prints `postilla <version>` to stdout and exits 0 ([Process](#process)).
 
 ### Story folder
 
@@ -520,6 +521,20 @@ Once every `.tilla` is built, it sends the catalogue's `PUT`s ([Catalogue](#cata
 
 It prints `ship <folder>` before each folder, then what each step prints. There is no pause for listening: the review place is staging, so the intended flow is `ship --staging`, then `promote` once the story is checked there. A step that fails stops that folder with its usual one line, and `ship` goes on with the next folder; the exit code is 1 when any folder failed. It needs what the three commands need.
 
+### `postilla status`
+
+`postilla status [folder...]` prints one line per story to stdout and exits 0; it never writes anything (no `story.json`, no audio, no dict cache). Without folders it takes every directory under `./stories` that has a `story.json`, sorted by name. Each line:
+
+```
+stories/la-lupa-parte-prima: translated it pt-BR; narrated it yes; staging published, matches local; production not published
+```
+
+- `translated`: the languages in `translations`, then `, <lang> missing` for each language with `translate` 1 that it lacks.
+- `narrated`: each language with `target` 1 (or with `audio`) and its state: `yes` (narrated from its current text, `.opus` and `.flac` in the folder), `stale` (the text changed since), `files missing`, or `no`; `none` when there is no target.
+- `staging`, then `production`: `not published` (no record of the story in the feed), `removed`, or `published, matches local` / `published, differs from local`: whether every translation is published with the sha256 that `publish` would build here, built with the cached `dict.db` in that server's `POSTILLA_DICT_DIR` (exactly one `*.db`, as `vocab` takes it; nothing is downloaded). When it can't build, the column says why: `published, not compared (no single dict.db in ./dict)`, or the narration that `publish` would refuse. A server whose lists or feed fail after the retries shows `unreachable (<reason>)`, and one without a URL `not configured`; the other columns are still printed.
+
+A story whose `story.json` breaks a rule gets the rule's line instead (`stories/x: story.json: level: not 1 to 6`). Its configuration is only the two `POSTILLA_SERVER_URL`s (production's from the environment or `./cli.env`, staging's from `./cli.staging.env` alone, as `promote` reads them) and each file's `POSTILLA_DICT_DIR`. The languages, with their `target` and `translate`, are production's, or staging's when production doesn't answer.
+
 ### `postilla vocab`
 
 Prints how much of the Italian is outside the NVdB vocabolario fondamentale, for adapting a text to a level before publishing it. It checks `story.json` by the same rules as the other commands, then counts every word of the `it` translation's sentences (the word rule in [tilla.md, Words](tilla.md#words)) by band with `tilla.Bands`, the lookup `tilla.build` uses for `band_words` ([Vocabulary coverage](#vocabulary-coverage)), so its counts are the `band_words` that `publish` would write with the same `dict.db` and the app shows. Title and subtitle aren't counted, as in `band_words`. It prints to stdout:
@@ -678,7 +693,7 @@ Integration tests through the public entry points only (see `.agents/rules/testi
 
 The fakes of OpenCode, Speechify and R2 take a `chaos` seed: each request then draws a fault from `harness.Chaos` (a 503 with `Retry-After: 0`, an answer lost after the fake acted on the request, a slow answer, a dropped connection, a cut upload, a short body), the same faults for the same seed. `cli_vocab.zig` runs `vocab` against a cached fixture `dict.db` with no other configuration; it calls no outside service, so it has no `chaos:` test (its download is `publish`'s, tested there). `cli_translate.zig`, `cli_narrate.zig` and `cli_publish.zig` each run their command under three seeds derived from the runner's `--seed` and check the outcome a user sees: exit 0 or 1, `story.json` never half-written, a narration that matches its files, a story never half-published in the feed, and a clean rerun that converges.
 
-The commands that talk to more than one server run in a `harness.Desk`: a production and a staging server, each behind a `harness.Proxy` (the CLI's `POSTILLA_SERVER_URL`, which forwards every request and, with a seed, draws the same `harness.Chaos` faults for the server's answers; `down` makes it a server that answers nothing but 503s), one `harness.Fake` for R2 that holds both story buckets with a fixture `dict.db`, and a temp current directory with `cli.env` (production) and `cli.staging.env` (staging). `cli_lists.zig` runs `lists push` and a `publish` that lists its author there, `cli_promote.zig` `--staging` and `promote`, and `cli_ship.zig` `ship` (the `Fake` also answers as Jev, DeepSeek and Speechify), each with a `chaos:` test that faults the servers and the outside services.
+The commands that talk to more than one server run in a `harness.Desk`: a production and a staging server, each behind a `harness.Proxy` (the CLI's `POSTILLA_SERVER_URL`, which forwards every request and, with a seed, draws the same `harness.Chaos` faults for the server's answers; `down` makes it a server that answers nothing but 503s), one `harness.Fake` for R2 that holds both story buckets with a fixture `dict.db`, and a temp current directory with `cli.env` (production) and `cli.staging.env` (staging). `cli_lists.zig` runs `lists push` and a `publish` that lists its author there, `cli_promote.zig` `--staging` and `promote`, and `cli_ship.zig` `ship` (the `Fake` also answers as Jev, DeepSeek and Speechify), each with a `chaos:` test that faults the servers and the outside services. `cli_status.zig` runs `status` against both servers, one of them down; it changes nothing anywhere, so it has no `chaos:` test.
 
 `test/fuzz.zig` fuzzes the boundary parsers (`wire.parseStory`, `wire.StoryId.parse`, `wire.Reader.lang`) and the HTTP layer through the harness. `zig build test` replays each fuzz test's corpus; `zig build test -Dtest-file=test/fuzz.zig --fuzz=<runs>` fuzzes (the `fuzz` workflow runs 5M every Monday). SQLite and the audio codecs are static libraries, so the fuzzer's instrumentation stays out of their C code.
 
